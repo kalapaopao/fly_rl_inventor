@@ -780,14 +780,17 @@ class DartGlideEnv(gym.Env):
             near_w = 1.0 + 1.5 * math.exp(-dist_now / 5.0)
             r_align = near_w * (0.55 * math.exp(-d_perp / 0.30) + 1.15 * math.exp(-d_lat / 0.12))
 
-        # 3. Continuous terminal vision centering + Proportional Navigation (LOS rate -> 0)
+        # 3. Sim2Real terminal vision reward: keep green beacon continuously inside the real
+        # camera FOV on its natural lower-half top-plate sight band (dy in [-0.83, -0.27]),
+        # while tightly regulating horizontal centering (dx -> 0) and lateral LOS rate (vdx -> 0).
         if step_info["vision_detected"]:
             vdx = float(step_info.get("vis_vdx", 0.0))
             vdy = float(step_info.get("vis_vdy", 0.0))
+            dy_err = max(0.0, abs(float(step_info["vis_dy"]) + 0.55) - 0.28)
             r_vis = (
                 1.2
-                * math.exp(-10.0 * (float(step_info["vis_dx"]) ** 2) - 6.0 * ((float(step_info["vis_dy"]) + 0.12) ** 2))
-                * math.exp(-1.5 * (vdx * vdx + vdy * vdy))
+                * math.exp(-10.0 * (float(step_info["vis_dx"]) ** 2) - 8.0 * (dy_err * dy_err))
+                * math.exp(-1.5 * (vdx * vdx) - 0.5 * (vdy * vdy))
             )
         else:
             r_vis = 0.0
@@ -818,29 +821,25 @@ class DartGlideEnv(gym.Env):
                 + 200.0 * math.exp(-0.5 * (d_min / 0.12) ** 2)
             )
             if term == "hit_target":
-                # Top landing plate dominant jackpot (+500 ~ +940)
-                r_term = 500.0 + r_prox
+                # Top landing plate dominant jackpot (+800 ~ +1240)
+                r_term = 800.0 + r_prox
             else:
-                # Near-miss credit: bounded closeness to the plate, so a hit within a
-                # few tens of cm still gets graded credit. The plate jackpot (500+,
-                # up to 940) still dominates this (max 340). Keep identical with
+                # Near-miss credit: bounded closeness to the plate without creating a
+                # high-reward comfort zone on the base. Keep identical with
                 # gpu_dart_env.py and ship_launch_trial.py.
                 r_close = (
-                    240.0 * math.exp(-0.5 * (d_min / 0.20) ** 2)
-                    + 80.0 * math.exp(-0.5 * (d_min / 0.50) ** 2)
+                    110.0 * math.exp(-0.5 * (d_min / 0.20) ** 2)
+                    + 45.0 * math.exp(-0.5 * (d_min / 0.50) ** 2)
                 )
                 if term == "hit_base":
                     if self._base_reward_branch(step_info) == "upper_impact":
-                        r_term = 20.0 + r_close      # red box: small tier bonus
+                        r_term = 15.0 + r_close      # red box: small tier bonus
                     else:
-                        r_term = -5.0 + r_close      # green lower base
+                        r_term = -10.0 + r_close     # green lower base
                 else:
-                    # Failed terminal outcomes (hit_ground / overshot / timeout) must
-                    # stay non-positive. The old +0.5*r_close could turn a close miss
-                    # into a positive terminal score, rewarding failure and leaving
-                    # 3/124 ground-hit eval episodes with positive terminal returns.
-                    # Near-distance improvement remains in the process terms.
-                    r_term = -30.0 - 25.0 * min(d_min, 5.0)
+                    # Failed terminal outcomes (hit_ground / overshot / timeout) stay
+                    # non-positive; moderated cliff avoids scaring policy from lifting onto plate.
+                    r_term = -15.0 - 15.0 * min(d_min, 5.0)
 
         if term is not None:
             # A terminal step only carries the terminal score.  In particular the
@@ -996,8 +995,12 @@ class DartGlideEnv(gym.Env):
         rel_vec = self.target_world - nose_pos
         v_hat = vel / max(spd, 1e-6)
         vel_align_cos = float(np.dot(v_hat, rel_vec / max(dist, 1e-6))) if spd > 0.5 else 0.0
-        proj = max(0.0, float(np.dot(rel_vec, v_hat)))
-        d_perp_m = float(np.linalg.norm(rel_vec - proj * v_hat)) if spd > 0.5 else dist
+        t_go = min(0.45, max(0.0, dist / max(spd, 4.0)))
+        z_lead = min(0.40, 0.5 * 5.5 * t_go * t_go) if float(vel[2]) <= 0.0 else 0.0
+        rel_aim = rel_vec.copy()
+        rel_aim[2] += z_lead
+        proj = max(0.0, float(np.dot(rel_aim, v_hat)))
+        d_perp_m = float(np.linalg.norm(rel_aim - proj * v_hat)) if spd > 0.5 else dist
         v_xy_n = float(math.hypot(vel[0], vel[1]))
         d_lat_m = abs(float(rel_vec[0] * vel[1] - rel_vec[1] * vel[0])) / max(v_xy_n, 1e-6) if v_xy_n > 0.5 else dist
         aoa_rad, _ = self._compute_aero_angles_rad()

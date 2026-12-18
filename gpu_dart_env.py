@@ -2373,8 +2373,14 @@ class GpuDartVecEnv:
         spd = vel_end.norm(dim=-1)
         rel_tgt = self.target_world.unsqueeze(0) - nose_end
         v_hat = vel_end / spd.clamp(min=1e-6).unsqueeze(-1)
-        proj = (rel_tgt * v_hat).sum(dim=-1).clamp(min=0.0)
-        d_perp = torch.where(spd > 0.5, (rel_tgt - proj.unsqueeze(-1) * v_hat).norm(dim=-1), dist_end)
+        # Gravity-drop lead for descent aiming so straight-line velocity alignment
+        # doesn't systematically pull the glider 15-20 cm short/low into the base.
+        t_go = (dist_end / spd.clamp(min=4.0)).clamp(0.0, 0.45)
+        z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 5.5 * t_go * t_go).clamp(0.0, 0.40), torch.zeros_like(t_go))
+        rel_aim = rel_tgt.clone()
+        rel_aim[:, 2] = rel_aim[:, 2] + z_lead
+        proj = (rel_aim * v_hat).sum(dim=-1).clamp(min=0.0)
+        d_perp = torch.where(spd > 0.5, (rel_aim - proj.unsqueeze(-1) * v_hat).norm(dim=-1), dist_end)
         v_xy = torch.hypot(vel_end[:, 0], vel_end[:, 1])
         d_lat = torch.where(v_xy > 0.5, (rel_tgt[:, 0] * vel_end[:, 1] - rel_tgt[:, 1] * vel_end[:, 0]).abs() / v_xy.clamp(min=1e-6), dist_end)
 
@@ -2392,12 +2398,15 @@ class GpuDartVecEnv:
             0.50 * torch.exp(-d_lat / 0.25),
             near_w * (0.55 * torch.exp(-d_perp / 0.30) + 1.15 * torch.exp(-d_lat / 0.12)),
         )
-        # Continuous terminal vision centering + Proportional Navigation (LOS rate -> 0)
+        # Sim2Real terminal vision reward: keep green beacon continuously inside the real
+        # camera FOV on its natural lower-half top-plate sight band (dy in [-0.83, -0.27]),
+        # while tightly regulating horizontal centering (dx -> 0) and lateral LOS rate (vdx -> 0).
+        dy_err = (self.vis_dy + 0.55).abs().sub(0.28).clamp(min=0.0)
         r_vis = torch.where(
             vis_ok,
             1.2
-            * torch.exp(-10.0 * (self.vis_dx * self.vis_dx) - 6.0 * ((self.vis_dy + 0.12) ** 2))
-            * torch.exp(-1.5 * (self.vis_vdx * self.vis_vdx + self.vis_vdy * self.vis_vdy)),
+            * torch.exp(-10.0 * (self.vis_dx * self.vis_dx) - 8.0 * (dy_err * dy_err))
+            * torch.exp(-1.5 * (self.vis_vdx * self.vis_vdx) - 0.5 * (self.vis_vdy * self.vis_vdy)),
             torch.zeros_like(self.vis_dx),
         )
 
@@ -2425,17 +2434,17 @@ class GpuDartVecEnv:
             + 200.0 * torch.exp(-0.5 * (d_m / 0.12) ** 2)
         )
         r_term = torch.zeros(B, device=dev, dtype=dt_t)
-        r_term = torch.where(term_code == 1, 500.0 + r_prox, r_term)
+        r_term = torch.where(term_code == 1, 800.0 + r_prox, r_term)
         # Only the top plate is a jackpot. A bounded near-miss credit is given by how
         # close the nose got, so hitting the base a few tens of cm from the plate still
-        # gets graded credit. Tier follows geom + red-zone entry + closest nose height.
+        # gets graded credit without creating a high-reward comfort zone on the base.
         # Keep identical with dart_rl_env.py and ship_launch_trial.py.
         r_close = (
-            240.0 * torch.exp(-0.5 * (d_m / 0.20) ** 2)
-            + 80.0 * torch.exp(-0.5 * (d_m / 0.50) ** 2)
+            110.0 * torch.exp(-0.5 * (d_m / 0.20) ** 2)
+            + 45.0 * torch.exp(-0.5 * (d_m / 0.50) ** 2)
         )
-        base_upper = 20.0 + r_close
-        base_lower = -5.0 + r_close
+        base_upper = 15.0 + r_close
+        base_lower = -10.0 + r_close
         # A near miss is graded red if the touched geom is an upper part, if the
         # nose entered the red zone, or if the closest nose height is in the red
         # band.  Mirrors DartGlideEnv._base_reward_branch and ship_launch_trial.py.
@@ -2445,8 +2454,8 @@ class GpuDartVecEnv:
         base_rew = torch.where(red_impact, base_upper, base_lower)
         r_term = torch.where(term_code == 2, base_rew, r_term)
         # Failed terminal outcomes (ground / overshot / timeout) are always
-        # non-positive; no terminal r_close credit for failed flights.
-        r_term = torch.where(term_code >= 3, -30.0 - 25.0 * d_m.clamp(max=5.0), r_term)
+        # non-positive; moderated cliff avoids scaring the policy away from lifting onto the plate.
+        r_term = torch.where(term_code >= 3, -15.0 - 15.0 * d_m.clamp(max=5.0), r_term)
 
         shaping = r_prog + r_align + r_vis + r_stab + r_smooth
         # Terminal step carries only the terminal score; never score post-impact

@@ -376,7 +376,7 @@ def run_once(argv=None):
                 rew_state['term_done']=True
                 dm=rew_state['min_d_plate']  # plate centre, same as DartGlideEnv.min_dist_to_target
                 r_prox=80.0*np.exp(-0.5*(dm/0.80)**2)+160.0*np.exp(-0.5*(dm/0.30)**2)+200.0*np.exp(-0.5*(dm/0.12)**2)
-                r_close=240.0*np.exp(-0.5*(dm/0.20)**2)+80.0*np.exp(-0.5*(dm/0.50)**2)
+                r_close=110.0*np.exp(-0.5*(dm/0.20)**2)+45.0*np.exp(-0.5*(dm/0.50)**2)
                 surf=str(session.first.get('surface','')) if session.first else ''
                 geom_upper = surf.startswith(('base_upper_housing','base_upper_wing'))
                 red_impact = (geom_upper or bool(rew_state.get('entered_red', False))
@@ -384,13 +384,13 @@ def run_once(argv=None):
                 # Tier follows geom + red-zone/height, identical to
                 # dart_rl_env.py and gpu_dart_env.py.
                 if 'base_landing_plate' in surf:
-                    r_term=500.0+r_prox
+                    r_term=800.0+r_prox
                 elif red_impact:
-                    r_term=20.0+r_close
+                    r_term=15.0+r_close
                 elif surf and surf!='floor':
-                    r_term=-5.0+r_close
+                    r_term=-10.0+r_close
                 else:
-                    r_term=-30.0-25.0*min(dm,5.0)
+                    r_term=-15.0-15.0*min(dm,5.0)
                 rew_state['term']=float(r_term)
                 rew_state['total']=rew_state['prog']+rew_state['align']+rew_state['vis']+rew_state['stab']+rew_state['smooth']+rew_state['term']
                 return
@@ -401,8 +401,12 @@ def run_once(argv=None):
                 r_prog=0.8*(prev_d-dist)
                 vel=d.qvel[session.va:session.va+3];spd=float(np.linalg.norm(vel))
                 rel=tgt_pos_w-pos
-                v_hat=vel/max(spd,1e-6);proj=max(0.0,float(np.dot(rel,v_hat)))
-                d_perp=float(np.linalg.norm(rel-proj*v_hat)) if spd>0.5 else dist
+                v_hat=vel/max(spd,1e-6)
+                t_go=min(0.45,max(0.0,dist/max(spd,4.0)))
+                z_lead=min(0.40,0.5*5.5*t_go*t_go) if float(vel[2])<=0.0 else 0.0
+                rel_aim=rel.copy();rel_aim[2]+=z_lead
+                proj=max(0.0,float(np.dot(rel_aim,v_hat)))
+                d_perp=float(np.linalg.norm(rel_aim-proj*v_hat)) if spd>0.5 else dist
                 v_xy=float(np.hypot(vel[0],vel[1]))
                 d_lat=abs(float(rel[0]*vel[1]-rel[1]*vel[0]))/max(v_xy,1e-6) if v_xy>0.5 else dist
                 tel=controller.telemetry() if controller is not None else {}
@@ -414,7 +418,8 @@ def run_once(argv=None):
                 if vis_ok and isinstance(lv,dict):
                     _dx=float(lv.get('dx',0.0));_dy=float(lv.get('dy',0.0))
                     _vdx=float(lv.get('vdx',0.0));_vdy=float(lv.get('vdy',0.0))
-                    r_vis=1.2*np.exp(-10.0*(_dx*_dx)-6.0*((_dy+0.12)**2))*np.exp(-1.5*(_vdx*_vdx+_vdy*_vdy))
+                    _dy_err=max(0.0,abs(_dy+0.55)-0.28)
+                    r_vis=1.2*np.exp(-10.0*(_dx*_dx)-8.0*(_dy_err*_dy_err))*np.exp(-1.5*(_vdx*_vdx)-0.5*(_vdy*_vdy))
                 else:
                     r_vis=0.0
                 ang=flight_angles(m,d)
