@@ -51,10 +51,11 @@ PRESETS_GPU = {
 }
 
 # All three presets use identical Warp physics; resource scale only.
+# Keep batch_size <= 4096 for high PPO update frequency and save_freq >= 2M to avoid eval overhead.
 PRESETS_WARP = {
-    "light": dict(PRESETS_GPU["light"], n_envs=4096, batch_size=4096, cpu_threads=2, save_freq=1_000_000),
-    "balanced": dict(PRESETS_GPU["balanced"], n_envs=8192, batch_size=8192, cpu_threads=4, save_freq=1_000_000),
-    "max": dict(PRESETS_GPU["max"], n_envs=16384, batch_size=16384, cpu_threads=4, save_freq=1_000_000),
+    "light": dict(PRESETS_GPU["light"], n_envs=2048, batch_size=2048, cpu_threads=2, save_freq=1_000_000),
+    "balanced": dict(PRESETS_GPU["balanced"], n_envs=4096, batch_size=4096, cpu_threads=4, save_freq=2_000_000),
+    "max": dict(PRESETS_GPU["max"], n_envs=8192, batch_size=4096, cpu_threads=4, save_freq=2_500_000),
 }
 
 for _preset in PRESETS_WARP.values():

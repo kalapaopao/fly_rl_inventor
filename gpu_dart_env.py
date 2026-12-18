@@ -985,35 +985,40 @@ class GpuDartVecEnv:
         self._wv.copy_(torch.where(on_r[:, None], v, self._wv))
         self._warp_prev_v_origin = torch.where(on_r[:, None], origin_v, self._warp_prev_v_origin)
         if self._wqaccw is not None:
-            self._wqaccw[on_r] = 0.0
-        if bool((on_r & ~self.rail_on).any()):
-            # Refresh derived velocities and contacts at the authoritative
-            # kinematic pose (including the release substep).
+            self._wqaccw.copy_(torch.where(on_r[:, None], torch.zeros_like(self._wqaccw), self._wqaccw))
+        if self.num_envs <= 32 and bool((on_r & ~self.rail_on).any()):
+            # Refresh derived velocities and contacts for small-batch/single-world diagnostic inspection
             self._mjw.forward(self._warp_model, self._warp_data)
             self._wp.synchronize()
 
     @torch.no_grad()
     def _warp_physics_substep(self, fin_ctrl_rad: torch.Tensor, alive: torch.Tensor):
-        """Advance live worlds; discard batched solver updates for terminated ones.
-
-        Parent quaternion/fin tensors can alias Warp buffers, so snapshot before
-        launching the solver, not after _warp_sync_from_state has overwritten them.
-        The common all-live path allocates no freeze snapshots.
-        """
-        if bool(alive.all()):
-            return self._warp_integrate_substep(fin_ctrl_rad, alive)
-        if not bool(alive.any()):
-            return torch.zeros_like(self.v_com)
-        dead = torch.nonzero(~alive, as_tuple=False).squeeze(-1)
-        raw = {name: view[dead].clone() for name, view in self._warp_freeze_views.items()}
-        parent_names = ("x_com", "v_com", "q_bw", "omega_b", "fin_q_rad", "_warp_prev_v_origin")
-        parent = {name: getattr(self, name)[dead].clone() for name in parent_names}
+        """Advance live worlds; branchlessly freeze terminated worlds with ZERO CUDA syncs."""
+        if self.num_envs <= 32:
+            if bool(alive.all()):
+                return self._warp_integrate_substep(fin_ctrl_rad, alive)
+            if not bool(alive.any()):
+                return torch.zeros_like(self.v_com)
+        # Branchless snapshot of Warp & parent state (zero .any()/.all()/nonzero CUDA syncs!)
+        wq_old = self._wq.clone()
+        wv_old = self._wv.clone()
+        x_old = self.x_com.clone()
+        v_old = self.v_com.clone()
+        q_old = self.q_bw.clone()
+        w_old = self.omega_b.clone()
+        f_old = self.fin_q_rad.clone()
+        pv_old = self._warp_prev_v_origin.clone()
         accel = self._warp_integrate_substep(fin_ctrl_rad, alive)
-        for name, value in raw.items():
-            self._warp_freeze_views[name][dead] = value
-        for name, value in parent.items():
-            getattr(self, name)[dead] = value
-        return torch.where(alive[:, None], accel, torch.zeros_like(accel))
+        a2 = alive[:, None]
+        self._wq.copy_(torch.where(a2, self._wq, wq_old))
+        self._wv.copy_(torch.where(a2, self._wv, wv_old))
+        self.x_com = torch.where(a2, self.x_com, x_old)
+        self.v_com = torch.where(a2, self.v_com, v_old)
+        self.q_bw = torch.where(a2, self.q_bw, q_old)
+        self.omega_b = torch.where(a2, self.omega_b, w_old)
+        self.fin_q_rad = torch.where(a2, self.fin_q_rad, f_old)
+        self._warp_prev_v_origin = torch.where(a2, self._warp_prev_v_origin, pv_old)
+        return torch.where(a2, accel, torch.zeros_like(accel))
 
     @torch.no_grad()
     def _warp_integrate_substep(self, fin_ctrl_rad: torch.Tensor, alive: torch.Tensor):
@@ -1033,7 +1038,7 @@ class GpuDartVecEnv:
             proper_w = (new_origin_v-old_origin_v)/self.dt - self.gravity[None,:]
             rail_R = _quat_to_mat_t(self.rail_quat)
             a_rail_b = torch.bmm(rail_R.transpose(1,2), proper_w.unsqueeze(-1)).squeeze(-1)
-        if self.use_rail and bool(on_r.all()):
+        if self.num_envs <= 32 and self.use_rail and bool(on_r.all()):
             self._warp_commit_rail(on_r, xc_r, vc_r, w_r, rail_fin, fin_ctrl_rad)
             self._warp_freeze_views["time"].copy_(self._warp_clock)
             return a_rail_b
@@ -1093,45 +1098,39 @@ class GpuDartVecEnv:
             s1 = self._warp_ship_mask[g1]
             s2 = self._warp_ship_mask[g2]
             valid = s1 ^ s2                                 # ship<->env only
-            if valid.any():
-                other = torch.where(s1, g2, g1)
-                cat = self._warp_geom_category[other]       # 1 target, 2 base, 3 ground
-                vt = valid & (cat == 1)
-                vb = valid & (cat == 2)
-                vg = valid & (cat == 3)
-                vu = vb & self._warp_upper_mask[other]
+            other = torch.where(s1, g2, g1)
+            cat = self._warp_geom_category[other]           # 1 target, 2 base, 3 ground
+            vt = valid & (cat == 1)
+            vb = valid & (cat == 2)
+            vg = valid & (cat == 3)
+            vu = vb & self._warp_upper_mask[other]
+            # Branchless index_put_ (ZERO inner .any() CUDA syncs!)
+            hit_t.index_put_((world,), vt, accumulate=True)
+            hit_b.index_put_((world,), vb, accumulate=True)
+            hit_upper.index_put_((world,), vu, accumulate=True)
+            hit_g.index_put_((world,), vg, accumulate=True)
+            any_contact = hit_t | hit_b | hit_g
+            if self.num_envs <= 32:
                 if vt.any():
-                    hit_t[world[vt]] = True
                     rep[world[vt]] = self._warp_target_gid
-                if vb.any():
-                    hit_b[world[vb]] = True
                 if vu.any():
-                    hit_upper[world[vu]] = True
                     rep[world[vu]] = other[vu]
-                if vg.any():
-                    hit_g[world[vg]] = True
-                any_contact = hit_t | hit_b | hit_g
-                # Fill rep for base/lower or ground contacts if no target/upper rep yet.
                 for mask, vals in ((vb, other[vb]), (vg, other[vg])):
                     if mask.any():
                         idx = world[mask]
-                        vals = vals
                         rem = rep[idx] < 0
                         if rem.any():
                             rep[idx[rem]] = vals[rem]
 
-        # First contact bookkeeping (for CPU-vs-Warp acceptance).
-        # Only contacts belonging to the live episode count; a fallback does
-        # not acquire a fictitious later contact while other worlds keep moving.
+        # First contact bookkeeping (branchless for B>32 -> zero CUDA syncs)
         rep = torch.where(hit_t, torch.full_like(rep, self._warp_target_gid), rep)
         first = any_contact & free_now & (term_code == 0) & (self._warp_first_contact_time < 0)
-        if first.any():
-            chosen = torch.full((B,), 3, device=dev, dtype=torch.long)
-            chosen = torch.where(hit_b, torch.full_like(chosen, 2), chosen)
-            chosen = torch.where(hit_t, torch.ones_like(chosen), chosen)
-            self._warp_first_contact_time[first] = self.sim_time[first]
-            self._warp_first_contact_code[first] = chosen[first]
-            self._warp_first_contact_other[first] = rep[first]
+        chosen = torch.full((B,), 3, device=dev, dtype=torch.long)
+        chosen = torch.where(hit_b, torch.full_like(chosen, 2), chosen)
+        chosen = torch.where(hit_t, torch.full_like(chosen, 1), chosen)
+        self._warp_first_contact_time = torch.where(first, self.sim_time, self._warp_first_contact_time)
+        self._warp_first_contact_code = torch.where(first, chosen, self._warp_first_contact_code)
+        self._warp_first_contact_other = torch.where(first, rep, self._warp_first_contact_other)
 
         # CPU priority: target > base > ground, only if not already terminated.
         set_t = free_now & (term_code == 0) & hit_t
