@@ -52,9 +52,9 @@ PRESETS_GPU = {
 
 # All three presets use identical Warp physics; resource scale only.
 PRESETS_WARP = {
-    "light": dict(PRESETS_GPU["light"], n_envs=256, batch_size=1024, cpu_threads=2),
-    "balanced": dict(PRESETS_GPU["balanced"], n_envs=1024, batch_size=2048, cpu_threads=4),
-    "max": dict(PRESETS_GPU["max"], n_envs=4096, batch_size=4096, cpu_threads=4),
+    "light": dict(PRESETS_GPU["light"], n_envs=4096, batch_size=4096, cpu_threads=2, save_freq=1_000_000),
+    "balanced": dict(PRESETS_GPU["balanced"], n_envs=8192, batch_size=8192, cpu_threads=4, save_freq=1_000_000),
+    "max": dict(PRESETS_GPU["max"], n_envs=16384, batch_size=16384, cpu_threads=4, save_freq=1_000_000),
 }
 
 for _preset in PRESETS_WARP.values():
@@ -267,7 +267,7 @@ class RlTrainPanel:
 
         # Row 0
         ttk.Label(grid, text="并行环境数:").grid(row=0, column=0, sticky="w", padx=4, pady=3)
-        ttk.Spinbox(grid, from_=1, to=4096, textvariable=self.var_n_envs, width=7).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Spinbox(grid, from_=1, to=32768, textvariable=self.var_n_envs, width=7).grid(row=0, column=1, sticky="w", padx=4)
         ttk.Label(grid, text="PyTorch 线程数:").grid(row=0, column=2, sticky="w", padx=8)
         ttk.Spinbox(grid, from_=1, to=16, textvariable=self.var_cpu_threads, width=7).grid(row=0, column=3, sticky="w", padx=4)
         ttk.Label(grid, text="Batch Size:").grid(row=0, column=4, sticky="w", padx=8)
@@ -647,7 +647,7 @@ class RlTrainPanel:
         try:
             n,b=int(self.var_n_envs.get()),int(self.var_batch_size.get())
             threads,nice=int(self.var_cpu_threads.get()),int(self.var_nice.get())
-            if not 1<=n<=4096 or b<2 or (n*16)%b:raise ValueError("环境数须1~4096；batch须整除环境数×16")
+            if not 1<=n<=32768 or b<2 or (n*16)%b:raise ValueError("环境数须1~32768；batch须整除环境数×16")
             if threads<1 or threads>max(1,os.cpu_count() or 1) or not 0<=nice<=19:raise ValueError("线程数或nice无效")
             if int(self.var_total_steps.get())<=0 or int(self.var_save_freq.get())<=0:raise ValueError("步数/保存间隔须为正整数")
             vals=[float(v.get()) for v in (self.var_lr,self.var_ent_coef,self.var_reset_std,self.var_init_cur)]

@@ -775,13 +775,20 @@ class DartGlideEnv(gym.Env):
             # Keep horizontal flight path straight without fighting the upward ballistic arc
             r_align = 0.50 * math.exp(-d_lat / 0.25)
         else:
-            # Boosted lateral + 3D velocity-vector alignment onto top landing plate (crushes |dX| < 6cm!)
-            r_align = 0.55 * math.exp(-d_perp / 0.30) + 1.15 * math.exp(-d_lat / 0.12)
+            # Near-range weighted lateral + 3D velocity-vector alignment onto top landing plate
+            dist_now = float(step_info.get("dist_to_target", 10.0))
+            near_w = 1.0 + 1.5 * math.exp(-dist_now / 5.0)
+            r_align = near_w * (0.55 * math.exp(-d_perp / 0.30) + 1.15 * math.exp(-d_lat / 0.12))
 
-        # 3. Single vision reward: +VISION_REWARD while detected inside the box,
-        # -VISION_OUTSIDE_PENALTY while detected outside it, 0 when not detected.
+        # 3. Continuous terminal vision centering + Proportional Navigation (LOS rate -> 0)
         if step_info["vision_detected"]:
-            r_vis = _VISION_REWARD if vision_box_inside(step_info["vis_dx"], step_info["vis_dy"]) else -_VISION_OUTSIDE_PENALTY
+            vdx = float(step_info.get("vis_vdx", 0.0))
+            vdy = float(step_info.get("vis_vdy", 0.0))
+            r_vis = (
+                1.2
+                * math.exp(-10.0 * (float(step_info["vis_dx"]) ** 2) - 6.0 * ((float(step_info["vis_dy"]) + 0.12) ** 2))
+                * math.exp(-1.5 * (vdx * vdx + vdy * vdy))
+            )
         else:
             r_vis = 0.0
 
@@ -1015,6 +1022,8 @@ class DartGlideEnv(gym.Env):
             vision_detected=bool(self.last_vis["detected"] > 0.5),
             vis_dx=float(self.last_vis["dx"]),
             vis_dy=float(self.last_vis["dy"]),
+            vis_vdx=float(self.last_vis["vdx"]),
+            vis_vdy=float(self.last_vis["vdy"]),
             on_rail=bool(self.rail is not None and self.rail.on_rail),
             roll_rate_rad_s=float(self.last_gyro[2]),
             gyro_norm_rad_s=float(np.linalg.norm(self.last_gyro)),

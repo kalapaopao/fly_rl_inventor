@@ -129,6 +129,8 @@ class RlPolicyFlightLoop:
         self.frozen_on_impact = False
         self._next_ctrl_t = 0.0
         self._body_id = None
+        self._dof_adr = 0
+        self._prev_v_origin = None
         self._green_world = None
         self._rail_slider_id = None
 
@@ -136,13 +138,18 @@ class RlPolicyFlightLoop:
         if self._body_id is not None:
             return
         self._body_id = m.body("base_link").id
+        j_id = int(m.body_jntadr[self._body_id])
+        self._dof_adr = int(m.jnt_dofadr[j_id]) if j_id >= 0 else 0
+        self._prev_v_origin = d.qvel[self._dof_adr : self._dof_adr + 3].copy()
         sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "base_green_light_center")
         if sid >= 0:
             self._green_world = d.site_xpos[sid].copy()
         else:
             gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "base_landing_plate")
             self._green_world = d.geom_xpos[gid].copy() if gid >= 0 else np.array([0.0, 12.0, 1.5])
-        self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "launch_rail_slider_slide")
+        self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "rail_slider_slide")
+        if self._rail_slider_id < 0:
+            self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "launch_rail_slider_slide")
         R_init = d.xmat[self._body_id].reshape(3, 3)
         self.last_g_body = R_init.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
@@ -216,15 +223,29 @@ class RlPolicyFlightLoop:
             qadr = int(m.jnt_qposadr[self._rail_slider_id])
             on_rail = bool(d.qpos[qadr] < 0.495 and t_cur < 0.25)
 
+        # Track true base-origin velocity for physical on-rail proper acceleration (matches Warp GPU & real ICM-42688)
+        v_origin_now = d.qvel[self._dof_adr : self._dof_adr + 3].copy()
+        a_kin_world = (v_origin_now - self._prev_v_origin) / max(float(dt_s), 1e-6)
+        self._prev_v_origin = v_origin_now
+
         # 1. Push IMU sample through 50 Hz DLPF + SPI + Uplink UART delay buffer
         if imu_row is not None:
-            g_raw = np.asarray(imu_row.get("imu_gyro_rad_s", imu_row.get("gyro_rad_s", [0.0, 0.0, 0.0])), dtype=np.float64)
-            a_raw = np.asarray(imu_row.get("imu_accel_m_s2", imu_row.get("accel_m_s2", [0.0, 0.0, 0.0])), dtype=np.float64)
+            if "measured_gyro_x" in imu_row:
+                g_raw = np.array([imu_row["measured_gyro_x"], imu_row["measured_gyro_y"], imu_row["measured_gyro_z"]], dtype=np.float64)
+            else:
+                g_raw = np.asarray(imu_row.get("imu_gyro_rad_s", imu_row.get("gyro_rad_s", [0.0, 0.0, 0.0])), dtype=np.float64)
+            if "measured_accel_x" in imu_row:
+                a_raw = np.array([imu_row["measured_accel_x"], imu_row["measured_accel_y"], imu_row["measured_accel_z"]], dtype=np.float64)
+            else:
+                a_raw = np.asarray(imu_row.get("imu_accel_m_s2", imu_row.get("accel_m_s2", [0.0, 0.0, 0.0])), dtype=np.float64)
+            R_now = d.xmat[self._body_id].reshape(3, 3)
+            if on_rail:
+                # On the kinematic rail, mj_forward omits elastic catapult accel; compute true proper accel (a - g) in body frame
+                a_raw = R_now.T @ (a_kin_world - np.array([0.0, 0.0, -9.81], dtype=np.float64))
             self.imu_spi.push(t_cur, g_raw)
             g_filt = self.imu_spi.poll(t_cur)
             if g_filt is None:
                 g_filt = g_raw
-            R_now = d.xmat[self._body_id].reshape(3, 3)
             g_b = R_now.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
             jit_u = float(self._rng.uniform(-self.cmd_jitter_s, self.cmd_jitter_s)) if self.cmd_jitter_s > 0.0 else 0.0
             self.imu_packet_queue.append((t_cur + max(0.0, self.imu_uplink_delay_s + jit_u), g_filt, a_raw, g_b))

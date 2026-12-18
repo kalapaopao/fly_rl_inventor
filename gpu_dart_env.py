@@ -2344,23 +2344,18 @@ class GpuDartVecEnv:
         r_prog = 0.8 * (self.prev_dist - dist_end)
         vis_ok = self.vis_det > 0.5
         is_asc = (vel_end[:, 2] > 0.0) & (~vis_ok)
+        near_w = 1.0 + 1.5 * torch.exp(-dist_end / 5.0)
         r_align = torch.where(
             is_asc,
             0.50 * torch.exp(-d_lat / 0.25),
-            0.55 * torch.exp(-d_perp / 0.30) + 1.15 * torch.exp(-d_lat / 0.12),
+            near_w * (0.55 * torch.exp(-d_perp / 0.30) + 1.15 * torch.exp(-d_lat / 0.12)),
         )
-        # Single vision reward: detected inside box -> +VISION_REWARD,
-        # detected outside box -> -VISION_OUTSIDE_PENALTY, not detected -> 0.
-        vis_in_box = (
-            vis_ok
-            & (self.vis_dx.abs() <= VISION_BOX_HALF_WIDTH)
-            & ((self.vis_dy - _VISION_BOX_CENTER_DY).abs() <= VISION_BOX_HALF_HEIGHT)
-        )
+        # Continuous terminal vision centering + Proportional Navigation (LOS rate -> 0)
         r_vis = torch.where(
             vis_ok,
-            torch.where(vis_in_box,
-                        torch.full_like(self.vis_dx, _VISION_REWARD),
-                        torch.full_like(self.vis_dx, -_VISION_OUTSIDE_PENALTY)),
+            1.2
+            * torch.exp(-10.0 * (self.vis_dx * self.vis_dx) - 6.0 * ((self.vis_dy + 0.12) ** 2))
+            * torch.exp(-1.5 * (self.vis_vdx * self.vis_vdx + self.vis_vdy * self.vis_vdy)),
             torch.zeros_like(self.vis_dx),
         )
 

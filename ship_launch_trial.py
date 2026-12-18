@@ -409,11 +409,12 @@ def run_once(argv=None):
                 lv=getattr(controller,'last_vis',None) if controller is not None else None
                 vis_ok=bool(tel.get('vision_detected',False))
                 is_asc=(float(vel[2])>0.0) and (not vis_ok)
-                r_align=(0.50*np.exp(-d_lat/0.25)) if is_asc else (0.55*np.exp(-d_perp/0.30)+1.15*np.exp(-d_lat/0.12))
+                near_w=1.0+1.5*np.exp(-dist/5.0)
+                r_align=(0.50*np.exp(-d_lat/0.25)) if is_asc else (near_w*(0.55*np.exp(-d_perp/0.30)+1.15*np.exp(-d_lat/0.12)))
                 if vis_ok and isinstance(lv,dict):
-                    from vision_zone import VISION_REWARD, VISION_OUTSIDE_PENALTY, inside as vision_box_inside
-                    r_vis=(VISION_REWARD if vision_box_inside(lv.get('dx', 9.0), lv.get('dy', 9.0))
-                           else -VISION_OUTSIDE_PENALTY)
+                    _dx=float(lv.get('dx',0.0));_dy=float(lv.get('dy',0.0))
+                    _vdx=float(lv.get('vdx',0.0));_vdy=float(lv.get('vdy',0.0))
+                    r_vis=1.2*np.exp(-10.0*(_dx*_dx)-6.0*((_dy+0.12)**2))*np.exp(-1.5*(_vdx*_vdx+_vdy*_vdy))
                 else:
                     r_vis=0.0
                 ang=flight_angles(m,d)

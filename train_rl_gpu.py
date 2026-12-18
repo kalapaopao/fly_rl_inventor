@@ -449,7 +449,7 @@ def main():
     vf_coef = 0.5
     max_grad_norm = 0.5
     ent_coef = float(args.ent_coef)
-    min_log_std = math.log(0.18)
+    min_log_std = math.log(0.07)  # ~3 deg fin exploration floor for terminal precision
 
     buf_actor = torch.zeros((T, B, env.actor_dim), device=device, dtype=torch.float32)
     buf_critic = torch.zeros((T, B, env.critic_dim), device=device, dtype=torch.float32)
@@ -752,14 +752,11 @@ def main():
                     win = win[-3:]
                     state["cur_eval_window"] = win
                     if cur < 0.125:
-                        req_plate, req_last, req_base, req_cep = 45.0, 40.0, 85.0, 0.22
+                        req_plate, req_last, req_base, req_cep = 25.0, 20.0, 90.0, 0.20
                     elif cur < 0.375:
-                        req_plate, req_last, req_base, req_cep = 30.0, 25.0, 85.0, 0.22
-                    elif cur < 0.625:
-                        req_plate, req_last, req_base, req_cep = 25.0, 20.0, 80.0, 0.25
+                        req_plate, req_last, req_base, req_cep = 22.0, 18.0, 88.0, 0.21
                     else:
-                        # cur=0.75 -> 1.00 and cur=1.00 -> 1.25 (Stage 6 Mixed 1-5 Fusion)
-                        req_plate, req_last, req_base, req_cep = 25.0, 20.0, 80.0, 0.25
+                        req_plate, req_last, req_base, req_cep = 20.0, 16.0, 85.0, 0.23
                     if len(win) >= 3:
                         m_plate = sum(x["plate"] for x in win) / 3.0
                         m_base = sum(x["base"] for x in win) / 3.0
