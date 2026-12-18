@@ -466,6 +466,9 @@ class GpuDartVecEnv:
             from warp_link_settings import validate_warp_config, runtime_config
             validate_warp_config(self.rand_cfg)
             self.link_runtime = runtime_config(self.rand_cfg)
+        self._imu_gyro_bias_t = torch.as_tensor(self.imu_cfg.get("gyro_bias_rad_s", [0.0, 0.0, 0.0]), device=self.device, dtype=self.dtype)
+        self._imu_accel_bias_t = torch.as_tensor(self.imu_cfg.get("accel_bias_m_s2", [0.0, 0.0, 0.0]), device=self.device, dtype=self.dtype)
+        self._imu_quantize_16bit = bool(self.imu_cfg.get("quantize_16bit", False))
         self.link_diagnostics = None
 
         def _t(arr, dtype=None):
@@ -863,6 +866,11 @@ class GpuDartVecEnv:
         self._warp_first_contact_time = torch.full((self.num_envs,), -1.0, device=self.device, dtype=self.dtype)
         self._warp_first_contact_code = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self._warp_first_contact_other = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
+        try:
+            from warp_aero_kernel import WarpAeroKernel
+            self._compute_aero_wrench = WarpAeroKernel(self)
+        except Exception:
+            pass
         # Reset writes sampled body parameters and recomputes derived constants.
         print(f"[Warp Backend] nworld={self.num_envs} nconmax={self.warp_nconmax} njmax={self.warp_njmax}; "
               f"geom={ngeom} (simplified collision); native per-world body_dynamics DR enabled", flush=True)
@@ -2212,11 +2220,11 @@ class GpuDartVecEnv:
                 g_meas = g_meas + self._randn((B, 3)) * self.imu_gyro_sigma
                 a_meas = a_meas + self._randn((B, 3)) * self.imu_accel_sigma
             if self.backend == "warp":
-                g_meas = g_meas + torch.as_tensor(self.imu_cfg["gyro_bias_rad_s"],device=dev,dtype=dt_t)
-                a_meas = a_meas + torch.as_tensor(self.imu_cfg["accel_bias_m_s2"],device=dev,dtype=dt_t)
+                g_meas = g_meas + self._imu_gyro_bias_t
+                a_meas = a_meas + self._imu_accel_bias_t
             g_meas = g_meas.clamp(-self.imu_gyro_lim, self.imu_gyro_lim)
             a_meas = a_meas.clamp(-self.imu_accel_lim, self.imu_accel_lim)
-            if self.backend == "warp" and self.imu_cfg.get("quantize_16bit", False):
+            if self.backend == "warp" and self._imu_quantize_16bit:
                 g_lsb, a_lsb = self.imu_gyro_lim/32768., self.imu_accel_lim/32768.
                 g_meas = torch.round(g_meas/g_lsb).clamp(-32768,32767)*g_lsb
                 a_meas = torch.round(a_meas/a_lsb).clamp(-32768,32767)*a_lsb
