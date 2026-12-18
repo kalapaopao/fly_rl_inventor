@@ -1,0 +1,21 @@
+{
+  "enabled": true,
+  "sample_rate_hz": 200,
+  "seed": 42688,
+  "mount_position_m": [0.06, 0.0, 0.24],
+  "mount_rpy_deg": [0.0, 0.0, 0.0],
+  "ship_mount_position_m": [0.0, 0.0, 0.0],
+  "ship_mount_rpy_deg": [0.0, 0.0, 0.0],
+  "ship_install_enabled": true,
+  "ship_axis_length_m": 0.14,
+  "ship_axis_radius_m": 0.002,
+  "accel_range_g": 16,
+  "gyro_range_dps": 2000,
+  "noise_bandwidth_hz": 50.0,
+  "accel_noise_density_ug_sqrt_hz": 70.0,
+  "gyro_noise_density_mdps_sqrt_hz": 2.8,
+  "accel_bias_m_s2": [0.0, 0.0, 0.0],
+  "gyro_bias_rad_s": [0.0, 0.0, 0.0],
+  "noise_enabled": true,
+  "quantize_16bit": true
+}

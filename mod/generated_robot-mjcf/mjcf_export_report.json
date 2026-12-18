@@ -1,0 +1,45 @@
+{
+  "status": "ok",
+  "coordinate_schema_version": 3,
+  "coordinate_frame": "z_up_x_forward",
+  "rotation_convention": "Rz(yaw) * Ry(pitch) * Rx(roll)",
+  "rpy_unit": "radian",
+  "warnings": [
+    "已按所选位置驱动导出执行器，使用仿真初始增益；实机部署前请标定。"
+  ],
+  "errors": [],
+  "mjcf_file": "robot.xml",
+  "mesh_mode": "per_part",
+  "mesh_files": [],
+  "logical_mesh_count": 0,
+  "mesh_chunks_split": false,
+  "automatic_joint_roles": {
+    "schema": "stackforce.cad-auto-joint-roles.v1",
+    "joints": [
+      {
+        "id": "link_001_joint",
+        "name": "link_001_joint",
+        "role": "active",
+        "mode": "position"
+      },
+      {
+        "id": "link_003_joint",
+        "name": "link_003_joint",
+        "role": "active",
+        "mode": "position"
+      },
+      {
+        "id": "link_004_joint",
+        "name": "link_004_joint",
+        "role": "active",
+        "mode": "position"
+      },
+      {
+        "id": "link_005_joint",
+        "name": "link_005_joint",
+        "role": "active",
+        "mode": "position"
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+<mujoco model="arrow_rack_215202_preview">
+  <statistic center="0 0 0" extent="1.6"/>
+  <visual>
+    <global azimuth="120" elevation="-18" offwidth="960" offheight="720"/>
+    <headlight ambient="0.38 0.40 0.44" diffuse="0.55 0.55 0.55" specular="0.10 0.10 0.10"/>
+  </visual>
+  <asset>
+    <mesh name="rack_visual" file="arrow_rack_215202.stl" scale="0.001 0.001 0.001" inertia="shell"/>
+  </asset>
+  <worldbody>
+    <light pos="1 -2 3" dir="-1 2 -3" directional="true"/>
+    <geom name="rack_visual" type="mesh" mesh="rack_visual" pos="0.374259 0.008194 0.197050"
+          rgba="0.63 0.69 0.76 1" contype="0" conaffinity="0"/>
+  </worldbody>
+</mujoco>

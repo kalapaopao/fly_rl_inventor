@@ -1,0 +1,23 @@
+{
+  "source": "field_base_small.stl",
+  "output": "field_base_small_c.stl",
+  "units": "mm",
+  "faces": 159998,
+  "shift_mm": [
+    -0.25,
+    -575.5259,
+    638.9916
+  ],
+  "bbox_mm": {
+    "min": [
+      -595.213,
+      -576.674,
+      0.0
+    ],
+    "max": [
+      595.213,
+      576.675,
+      1092.272
+    ]
+  }
+}

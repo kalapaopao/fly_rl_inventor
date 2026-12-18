@@ -1,0 +1,23 @@
+{
+  "source": "field_outpost_small.stl",
+  "output": "field_outpost_small_c.stl",
+  "units": "mm",
+  "faces": 160000,
+  "shift_mm": [
+    34.95,
+    -734.1702,
+    283.9951
+  ],
+  "bbox_mm": {
+    "min": [
+      -265.553,
+      -734.487,
+      0.0
+    ],
+    "max": [
+      265.553,
+      734.487,
+      565.94
+    ]
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "source": "mod/Base_installation_153409.stl",
+  "colour_note": "Exact STL triangles, neutral shell and approximate lamp region colour",
+  "groups": [
+    {
+      "file": "part_0_00.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_01.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_02.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_03.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_04.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_05.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_06.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_07.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 160000
+    },
+    {
+      "file": "part_0_08.stl",
+      "rgba": [
+        0.72,
+        0.73,
+        0.75,
+        1
+      ],
+      "faces": 137336
+    },
+    {
+      "file": "part_1_00.stl",
+      "rgba": [
+        0.0667,
+        0.9804,
+        0.0627,
+        1
+      ],
+      "faces": 8556
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "source": "灯挡环.STEP",
+  "output": "light_ring.stl",
+  "units": "mm",
+  "bbox_mm": {
+    "min": [
+      -38.0,
+      -0.0,
+      -38.0
+    ],
+    "max": [
+      38.0,
+      9.0,
+      38.0
+    ]
+  },
+  "size_mm": [
+    76.0,
+    9.0,
+    76.0
+  ],
+  "triangles": 18606,
+  "stl_bytes": 930384,
+  "deflection_mm": 1.0,
+  "deflection_angle_rad": 0.35
+}

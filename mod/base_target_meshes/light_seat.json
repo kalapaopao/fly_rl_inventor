@@ -1,0 +1,26 @@
+{
+  "source": "修复版引导灯座.STEP",
+  "output": "light_seat.stl",
+  "units": "mm",
+  "bbox_mm": {
+    "min": [
+      -116.7611,
+      -92.8136,
+      963.4015
+    ],
+    "max": [
+      116.7611,
+      -9.0114,
+      1089.6473
+    ]
+  },
+  "size_mm": [
+    233.5223,
+    83.8022,
+    126.2458
+  ],
+  "triangles": 74508,
+  "stl_bytes": 3725484,
+  "deflection_mm": 2.0,
+  "deflection_angle_rad": 0.35
+}

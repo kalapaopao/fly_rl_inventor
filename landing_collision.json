@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "plate_top_center_m": [-0.00025, -0.0901445, 1.1244882],
+  "plate_half_size_m": [0.0675, 0.0625],
+  "plate_thickness_m": 0.006,
+  "pitch_deg": 27.5,
+  "friction": [1.0, 0.01, 0.001],
+  "lower_body_top_m": 0.95
+}

@@ -1,0 +1,13 @@
+{
+  "randomize_on_start": true,
+  "seed": null,
+  "reference": "green_heading",
+  "pitch": {
+    "center_deg": 33.0,
+    "half_range_deg": 5.0
+  },
+  "yaw": {
+    "center_deg": 0.0,
+    "half_range_deg": 5.0
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "enabled": true,
+  "width": 1280,
+  "height": 720,
+  "fovy_deg": 80.0,
+  "position_m": [0.0, 0.0, -0.081],
+  "rpy_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "show_marker": true,
+  "sensor": {
+    "enabled": true,
+    "capture_fps": 80.0,
+    "fps_range": null,
+    "interval_jitter_fraction": 0.0,
+    "drop_probability": 0.0,
+    "crop_width": 1088,
+    "fx": 1023.2,
+    "fy": 1022.2,
+    "cx": 643.8,
+    "cy": 382.8,
+    "yuv420": true,
+    "detect_stride": 1,
+    "detect_sample_steps": 1,
+    "exposure_us_reference": 3000,
+    "noise_std_rgb": 0.0,
+    "seed": 0
+  },
+  "housing": {
+    "enabled": false,
+    "distance_m": 0.04,
+    "opening_radii_m": [
+      0.056,
+      0.0315
+    ]
+  }
+}

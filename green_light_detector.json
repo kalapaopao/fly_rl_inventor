@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "green_min": 65,
+  "green_excess_min": 25,
+  "green_ratio_min": 2.5,
+  "area_min_px": 1,
+  "area_max_fraction": 0.08,
+  "aspect_max": 3.0,
+  "fill_min": 0.40
+}

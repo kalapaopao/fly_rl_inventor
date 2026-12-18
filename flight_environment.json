@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "seed": null,
+  "randomization_enabled": true,
+  "temperature_C": {"value": 22.0, "range": [18.0, 28.0]},
+  "relative_humidity_pct": {"value": 55.0, "range": [40.0, 65.0]},
+  "pressure_Pa": {"value": 101325.0, "range": [100000.0, 102000.0]},
+  "wind": {
+    "mean_speed_m_s": {"value": 0.2, "range": [0.0, 0.6]},
+    "direction_world_deg": {"value": 0.0, "range": [0.0, 360.0]},
+    "max_total_speed_m_s": 1.0,
+    "gust": {"enabled": true, "amplitude_world_m_s": [0.10, 0.10, 0.03], "frequency_hz_range": [0.10, 0.40]}
+  },
+  "provenance": "Mild near-sea-level scenario defaults, not measured launch weather. Uniform ambient conditions per trial; moist ideal-gas density, Buck saturation pressure, temperature-dependent dry-air Sutherland viscosity; smooth bounded spatially uniform wind, not CFD turbulence."
+}

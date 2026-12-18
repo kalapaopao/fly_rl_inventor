@@ -1,0 +1,22 @@
+{
+  "source": "field_outpost.stl",
+  "output": "field_outpost_small.stl",
+  "units": "mm",
+  "faces_in": 693506,
+  "faces_out": 160000,
+  "vertices_out": 78311,
+  "bbox_mm": {
+    "min": [
+      -300.503,
+      -0.317,
+      -283.995
+    ],
+    "max": [
+      230.603,
+      1468.657,
+      281.945
+    ]
+  },
+  "bytes_out": 8000084,
+  "weld_tolerance_mm": 0.1
+}

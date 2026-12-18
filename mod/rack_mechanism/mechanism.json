@@ -1,0 +1,80 @@
+{
+  "source": "Arrow rack model.stp",
+  "pivot_m": [
+    0.005431921032096649,
+    0.2489639575550284,
+    0.46976738632522785
+  ],
+  "pitch_axis": [
+    0.9999993389993693,
+    -0.0011311982401455826,
+    -0.0002058916363380066
+  ],
+  "forward": [
+    8.039594162505869e-19,
+    0.8358470599612916,
+    0.5489623779040462
+  ],
+  "ship_center_m": [
+    0.00494677233676076,
+    0.23782895357578987,
+    0.683834308673351
+  ],
+  "reference_angle_deg": 33.29585684426306,
+  "meshes": [
+    {
+      "name": "rail_base_visual",
+      "body": "base",
+      "file": "base.stl",
+      "rgba": [
+        0.6,
+        0.62,
+        0.65,
+        1
+      ],
+      "collision": false
+    },
+    {
+      "name": "rail_base_collision",
+      "body": "base",
+      "file": "base.stl",
+      "rgba": [
+        0.6,
+        0.62,
+        0.65,
+        1
+      ],
+      "collision": true
+    },
+    {
+      "name": "rail_stage_visual",
+      "body": "stage",
+      "file": "stage.stl",
+      "rgba": [
+        0.6,
+        0.62,
+        0.65,
+        1
+      ],
+      "collision": false
+    },
+    {
+      "name": "rail_stage_collision",
+      "body": "stage",
+      "file": "stage.stl",
+      "rgba": [
+        0.6,
+        0.62,
+        0.65,
+        1
+      ],
+      "collision": true
+    }
+  ],
+  "pitch_pivot_m": [
+    0.004946772336760759,
+    -0.5315903176477881,
+    0.1366262671002011
+  ],
+  "mechanism_mode": "fixed-base schematic yaw/pitch fixture"
+}

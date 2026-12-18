@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "seed": null,
+  "inner_radius_m": 23.0,
+  "outer_radius_m": 27.0,
+  "reference_radius_m": 25.0,
+  "sector_angle_deg": 40.0,
+  "show_region": true,
+  "height": {
+    "enabled": true,
+    "min_m": 0.3,
+    "max_m": 1.0
+  }
+}

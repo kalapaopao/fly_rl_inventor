@@ -1,0 +1,59 @@
+{
+  "enabled": true,
+  "model_type": "panel_strip",
+  "air_density_kg_m3": 1.225,
+  "dynamic_viscosity_Pa_s": 0.0000181,
+  "wind_world_m_s": [0.0, 0.0, 0.0],
+  "fluidcoef": [0.5, 0.25, 1.5, 1.0, 1.0],
+  "fuselage_center_m": [0.0, 0.0, 0.0],
+  "fuselage_half_axes_m": [0.022, 0.022, 0.080],
+  "fixed_tail_center_m": [0.0, 0.0, 0.040],
+  "fixed_tail_half_axes_m": [0.050, 0.0015, 0.025],
+  "initial_angular_velocity_body_deg_s": [0.0, 0.0, 0.0],
+  "fin_neutral_mode": "flow_aligned",
+  "fin_neutral_offsets_deg": [0.0, 0.0, 0.0, 0.0],
+  "fin_angles_deg": [0.0, 0.0, 0.0, 0.0],
+  "demo": {"enabled": false, "fin_index": 0, "angle_deg": 10.0, "start_s": 0.4, "end_s": 0.8},
+  "panel_strip": {
+    "fuselage_segments": 8,
+    "wing_strips_per_arm": 3,
+    "fin_strips_per_fin": 3,
+    "fuselage": {
+      "cd_axial_form": 0.22,
+      "cd_crossflow": 1.15,
+      "skin_friction_scale": 1.0,
+      "roll_skin_damping": 0.025
+    },
+    "fixed_wing": {
+      "cl_alpha_per_rad": 3.10,
+      "cd0": 0.022,
+      "cd90": 1.32,
+      "aspect_ratio": 2.20,
+      "oswald_efficiency": 0.78,
+      "stall_angle_deg": 18.0,
+      "stall_sharpness": 40.0,
+      "cp_attached_fraction": 0.25,
+      "cp_stalled_fraction": 0.50
+    },
+    "moving_fin": {
+      "cl_alpha_per_rad": 3.35,
+      "cd0": 0.024,
+      "cd90": 1.28,
+      "aspect_ratio": 2.40,
+      "oswald_efficiency": 0.80,
+      "stall_angle_deg": 15.0,
+      "stall_sharpness": 45.0,
+      "cp_attached_fraction": 0.25,
+      "cp_stalled_fraction": 0.50,
+      "hinge_load_enabled": true
+    },
+    "interaction": {
+      "wake_shadowing_enabled": true,
+      "wake_origin_z_m": 0.005,
+      "wake_radius_m": 0.042,
+      "wake_max_deficit": 0.45,
+      "forewing_downwash_factor": 0.22
+    }
+  },
+  "provenance": "CAD-extracted nonlinear wetted-fuselage & Sutherland-Hodgman clipped blade-element strip aerodynamic model (panel_strip, 32 elements: 8 outer-hull axial segments + 12 swept X-wing strips + 12 articulated tail-flap strips), with legacy 7-ellipsoid compatibility (model_type='ellipsoid'). Includes low-AR linear lift slope, smooth high-AoA stall drop-off & flat-plate drag surge, dynamic quarter-chord (25%) to mid-chord (50%) center-of-pressure shift, fuselage wake dynamic-pressure shadowing, forewing downwash, and real hinge blowback torque via mj_applyFT. Aerodynamic coefficients are low-Re engineering estimates pending wind-tunnel or instrumented flight system identification."
+}

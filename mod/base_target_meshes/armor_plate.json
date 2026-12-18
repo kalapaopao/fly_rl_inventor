@@ -1,0 +1,26 @@
+{
+  "source": "装甲板主体部分.STEP",
+  "output": "armor_plate.stl",
+  "units": "mm",
+  "bbox_mm": {
+    "min": [
+      -0.0001,
+      -68.1946,
+      -194.5208
+    ],
+    "max": [
+      237.5001,
+      124.5001,
+      15.9664
+    ]
+  },
+  "size_mm": [
+    237.5003,
+    192.6947,
+    210.4871
+  ],
+  "triangles": 159896,
+  "stl_bytes": 7994884,
+  "deflection_mm": 2.0,
+  "deflection_angle_rad": 0.35
+}

@@ -1,0 +1,22 @@
+{
+  "source": "Arrow rack model_215202.stl",
+  "output": "arrow_rack_215202.stl",
+  "units": "mm",
+  "faces_in": 14753987,
+  "faces_out": 179998,
+  "vertices_out": 53146,
+  "bbox_mm": {
+    "min": [
+      -910.611,
+      -294.666,
+      -564.955
+    ],
+    "max": [
+      162.093,
+      278.278,
+      170.856
+    ]
+  },
+  "bytes_out": 8999984,
+  "weld_tolerance_mm": 0.1
+}

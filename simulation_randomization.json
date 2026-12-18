@@ -1,0 +1,268 @@
+{
+  "schema_version": 1,
+  "seed": null,
+  "display": {
+    "state_sync_hz": 30.0,
+    "panel_hz": 10.0
+  },
+  "guide": {
+    "purpose": "统一试飞随机化配置；更改后重启程序。seed=null每次新启动抽新种子；--seed优先，固定整数可复现。",
+    "scene_inputs": "半径、扇区方位、高度、pitch、yaw，共5个启动随机量。XY是半径/方位派生值。",
+    "weather_inputs": "温度、相对湿度、气压、平均风速、风向，共5个启动随机量。密度/黏度由物理公式计算。",
+    "gust_inputs": "XYZ各一个频率与初相，共6个内部随机量；幅度为固定上限，风随仿真时间平滑变化。",
+    "sensor_noise": "另列IMU六轴每采样噪声；相机帧率区间/抖动/丢帧/图像噪声接口默认关闭。",
+    "scope": "仅ship_launch_trial.py使用本统一入口；旧模块与旧入口仍兼容原配置。"
+  },
+  "position": {
+    "enabled": true,
+    "seed": null,
+    "inner_radius_m": 23.0,
+    "outer_radius_m": 27.0,
+    "reference_radius_m": 25.0,
+    "sector_angle_deg": 40.0,
+    "show_region": true,
+    "height": {
+      "enabled": true,
+      "min_m": 0.65,
+      "max_m": 0.75
+    }
+  },
+  "attitude": {
+    "randomize_on_start": true,
+    "seed": null,
+    "reference": "green_heading",
+    "pitch": {
+      "center_deg": 33.0,
+      "half_range_deg": 1.5
+    },
+    "yaw": {
+      "center_deg": 0.0,
+      "half_range_deg": 2.0
+    }
+  },
+  "weather": {
+    "enabled": true,
+    "seed": null,
+    "randomization_enabled": true,
+    "temperature_C": {
+      "value": 22.0,
+      "range": [
+        18.0,
+        28.0
+      ]
+    },
+    "relative_humidity_pct": {
+      "value": 55.0,
+      "range": [
+        40.0,
+        65.0
+      ]
+    },
+    "pressure_Pa": {
+      "value": 101325.0,
+      "range": [
+        100000.0,
+        102000.0
+      ]
+    },
+    "wind": {
+      "mean_speed_m_s": {
+        "value": 0.2,
+        "range": [
+          0.0,
+          0.5
+        ]
+      },
+      "direction_world_deg": {
+        "value": 0.0,
+        "range": [
+          0.0,
+          360.0
+        ]
+      },
+      "max_total_speed_m_s": 1.2,
+      "gust": {
+        "enabled": true,
+        "amplitude_world_m_s": [
+          0.15,
+          0.15,
+          0.05
+        ],
+        "frequency_hz_range": [
+          0.15,
+          0.6
+        ]
+      },
+      "gust_pulse": {
+        "enabled": true,
+        "peak_speed_m_s": {
+          "value": 0.1,
+          "range": [
+            0.0,
+            0.25
+          ]
+        },
+        "start_s_range": [
+          0.25,
+          1.2
+        ],
+        "duration_s_range": [
+          0.25,
+          0.6
+        ]
+      }
+    },
+    "provenance": "Mild near-sea-level scenario defaults, not measured launch weather. Uniform ambient conditions per trial; moist ideal-gas density, Buck saturation pressure, temperature-dependent dry-air Sutherland viscosity; smooth bounded spatially uniform wind, not CFD turbulence."
+  },
+  "imu_noise": {
+    "noise_enabled": true,
+    "noise_bandwidth_hz": 50.0,
+    "accel_noise_density_ug_sqrt_hz": 70.0,
+    "gyro_noise_density_mdps_sqrt_hz": 2.8,
+    "accel_bias_m_s2": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "gyro_bias_rad_s": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "quantize_16bit": true
+  },
+  "camera_randomization": {
+    "capture_fps": 80.0,
+    "fps_range": null,
+    "interval_jitter_fraction": 0.0,
+    "drop_probability": 0.0,
+    "noise_std_rgb": 0.0
+  },
+  "launch_speed": {
+    "randomization_enabled": true,
+    "distance_matched": true,
+    "ref_radius_m": 25.0,
+    "ref_speed_m_s": 18.17,
+    "slope_m_s_per_m": 0.4614,
+    "scatter_m_s": 0.2,
+    "value_m_s": 18.17,
+    "range_m_s": [
+      16.95,
+      19.35
+    ],
+    "stroke_m": 0.5
+  },
+  "servo_link": {
+    "guide": "尾板指令链路（仿真扩展，实机协议目前不含尾板指令）。value 为固定值，range 为随机区间；上下限相同则该项固定。转速 667°/s 参考 PTK 7350MG-D 5.5g 版 4.8 V 规格。10 ms 为一阶响应时间常数初值，装配后需实测校准。angle_limit_deg 为训练指令限幅，MJCF 模型关节行程另行定义。",
+    "randomization_enabled": true,
+    "angle_limit_deg": {
+      "value": 60.0,
+      "range": [
+        60.0,
+        60.0
+      ]
+    },
+    "servo_rate_deg_s": {
+      "value": 667.0,
+      "range": [
+        667.0,
+        667.0
+      ]
+    },
+    "servo_lag_ms": {
+      "value": 10.0,
+      "range": [
+        10.0,
+        10.0
+      ]
+    },
+    "link_delay_ms": {
+      "value": 3.0,
+      "range": [
+        1.0,
+        10.0
+      ]
+    },
+    "link_jitter_ms": {
+      "value": 1.0,
+      "range": [
+        0.0,
+        3.0
+      ]
+    },
+    "drop_probability": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        0.05
+      ]
+    },
+    "corrupt_probability": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        0.02
+      ]
+    },
+    "watchdog_ms": {
+      "value": 200.0,
+      "range": [
+        100.0,
+        300.0
+      ]
+    },
+    "imu_delay_ms": {
+      "value": 3.5,
+      "range": [
+        1.5,
+        6.0
+      ]
+    }
+  },
+  "body_dynamics": {
+    "guide": "本体质量、质心（CG）与三轴转动惯量随机化，覆盖电池/线束装偏与称重误差（室内实战标定版）。",
+    "randomization_enabled": true,
+    "mass_scale": {"value": 1.0, "range": [0.96, 1.04]},
+    "com_offset_x_m": {"value": 0.0, "range": [-0.0015, 0.0015]},
+    "com_offset_y_m": {"value": 0.0, "range": [-0.0015, 0.0015]},
+    "com_offset_z_m": {"value": 0.0, "range": [-0.0025, 0.0025]},
+    "inertia_scale": {"value": 1.0, "range": [0.92, 1.08]}
+  },
+  "aero_uncertainty": {
+    "guide": "气动系数不确定性、四片大固定X翼装配微扭转(±0.5度)与四片尾板独立机械零位偏差(±0.8度)。",
+    "randomization_enabled": true,
+    "cl_alpha_scale": {"value": 1.0, "range": [0.90, 1.10]},
+    "drag_scale": {"value": 1.0, "range": [0.90, 1.10]},
+    "stall_angle_offset_deg": {"value": 0.0, "range": [-2.0, 2.0]},
+    "cp_offset_chord": {"value": 0.0, "range": [-0.03, 0.03]},
+    "fin_trim_half_range_deg": {"value": 0.0, "range": [0.0, 0.8]},
+    "fixed_wing_twist_half_range_deg": {"value": 0.0, "range": [0.0, 0.5]}
+  },
+  "launch_tip_off": {
+    "guide": "弹射离架瞬间的初始装填滚转角(±2.5度)与三轴初始角速度扰动(±15度/秒)，贴近真实滑轨离架。",
+    "randomization_enabled": true,
+    "initial_roll_deg": {"value": 0.0, "range": [-2.5, 2.5]},
+    "pitch_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]},
+    "yaw_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]},
+    "roll_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]}
+  },
+  "perception_and_contact": {
+    "guide": "机头相机安装微偏(±0.5度)、绿灯视觉检测像素抖动/随机漏检，以及顶部27.5度停机板接触摩擦随机化。",
+    "randomization_enabled": true,
+    "camera_pitch_offset_deg": {"value": 0.0, "range": [-0.5, 0.5]},
+    "camera_yaw_offset_deg": {"value": 0.0, "range": [-0.5, 0.5]},
+    "vision_pixel_jitter_px": {"value": 0.0, "range": [0.0, 2.0]},
+    "vision_dropout_prob": {"value": 0.0, "range": [0.0, 0.05]},
+    "landing_plate_friction": {"value": 1.0, "range": [0.4, 1.2]}
+  },
+  "launch_rail": {
+    "guide": "0.5m倾斜发射滑轨与滑块挂钩弹射机构：飞船180度倒置使机腹两个小挂钩朝向地面，勾住下方滑块销轴，滑块骑在0.5m导轨上方沿约33度滑轨滑行至约0.7m最高点离轨起飞。",
+    "enabled": true,
+    "invert_ship_180": true,
+    "rail_length_m": 0.50,
+    "slider_mass_kg": 0.045,
+    "rail_friction_mu": {"value": 0.06, "range": [0.03, 0.10]},
+    "hook_pos_body_m": [-0.0007, 0.0235, -0.0580],
+    "hook_tip_off_gain": 0.08
+  }
+}

@@ -1,0 +1,35 @@
+# === Local-only / private notes ===
+push到远端的需求/
+
+# === Training outputs, checkpoints, logs & collected hit seeds ===
+runs/
+seed/
+
+# === Python / MuJoCo / Editor caches & backups ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.bak
+*.bak_*
+*.tmp
+MUJOCO_LOG.TXT
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# === Huge raw CAD source files (>30-700 MB, exceed GitHub 100 MB limit; runtime meshes in mod/*/ are kept) ===
+mod/*.stp
+mod/*.step
+mod/Arrow rack model_215202.stl
+mod/Base_installation_153409.stl
+mod/rack_mechanism/tessellation.npz
+
+# === Large raw flight videos ===
+*.avi
+*.mp4
+*.mov

@@ -1,0 +1,47 @@
+"""Local contact approximation fitted to the Z-up 153409 base, metre units."""
+import json
+from pathlib import Path
+import xml.etree.ElementTree as ET
+import numpy as np
+
+CONFIG=Path(__file__).with_suffix('.json')
+
+
+def settings():
+    c=json.loads(CONFIG.read_text(encoding='utf-8'))
+    if type(c['enabled']) is not bool:raise ValueError('landing enabled must be boolean')
+    for key,count in [('plate_top_center_m',3),('plate_half_size_m',2),('friction',3)]:
+        a=np.asarray(c[key],float)
+        if a.shape!=(count,) or not np.isfinite(a).all():raise ValueError(f'invalid {key}')
+    if np.any(np.asarray(c['plate_half_size_m'])<=0) or np.any(np.asarray(c['friction'])<0):
+        raise ValueError('invalid plate dimensions/friction')
+    for key in ('plate_thickness_m','lower_body_top_m'):
+        if not np.isfinite(c[key]) or c[key]<=0:raise ValueError(f'invalid {key}')
+    if not np.isfinite(c['pitch_deg']) or abs(c['pitch_deg'])>=90:raise ValueError('invalid plate pitch')
+    return c
+
+
+def collision_xml():
+    c=settings()
+    if not c['enabled']:return ''
+    angle=np.radians(c['pitch_deg']);normal=np.array([0,-np.sin(angle),np.cos(angle)])
+    thickness=c['plate_thickness_m'];center=np.array(c['plate_top_center_m'])-normal*thickness/2
+    fmt=lambda v:' '.join(map(str,v))
+    holder=ET.Element('holder')
+    ET.SubElement(holder,'geom',name='base_landing_plate',type='box',pos=fmt(center),
+                  size=fmt([*c['plate_half_size_m'],thickness/2]),euler=fmt([angle,0,0]),
+                  friction=fmt(c['friction']),condim='4',group='2',rgba='0.2 0.8 0.3 0.5',
+                  contype='1',conaffinity='1')
+    # Conservative lower support, deliberately ending below the landing fixture.
+    top=c['lower_body_top_m']
+    ET.SubElement(holder,'geom',name='base_lower_support',type='box',pos=f'0 0 {top/2}',
+                  size=f'0.38 0.38 {top/2}',group='2',contype='1',conaffinity='1')
+    # Solid upper head housing around the green light (Z = 0.95..1.09m, strictly below tilted landing plate)
+    ET.SubElement(holder,'geom',name='base_upper_housing',type='box',pos='0 -0.090 1.020',
+                  size='0.120 0.100 0.070',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    # Solid left/right upper crossbar arms (|X| = 0.12..0.48m, Z = 0.95..1.14m, clear of central landing plate)
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)

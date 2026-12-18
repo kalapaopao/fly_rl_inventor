@@ -1,0 +1,291 @@
+"""Closed-loop RL PPO policy controller compatible with LaunchSession & 3D MuJoCo viewer."""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+from pathlib import Path
+import pickle
+import numpy as np
+import mujoco
+
+from dart_rl_env import FastPinholeVision, decoupled_action_to_fins
+from front_camera import settings as camera_settings
+from stm32_flight_controller import DigitalServoBank330Hz
+from vision_mcu_link import Stm32ImuSpiReceiver
+
+
+class RlPolicyFlightLoop:
+    """Runs a trained SB3 PPO model + VecNormalize stats inside ship_launch_trial.py."""
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        link_cfg: dict,
+        tag: str = "best",
+        seed: int = 0,
+        control_hz: float = 50.0,
+        max_flight_s: float = 3.5,
+        invert_180: bool = True,
+    ):
+        import torch
+        from stable_baselines3 import PPO
+        import train_rl  # noqa: F401 - register AsymmetricActorCriticPolicy for PPO.load()
+
+        # Keep CPU inference single-threaded (<0.2 ms) so 3D viewer never thrashes against 12 training workers
+        torch.set_num_threads(1)
+
+        self.model_dir = Path(model_dir).resolve()
+        self.tag = str(tag)
+        self.link_cfg = dict(link_cfg or {})
+        self.seed = int(seed)
+        self.control_hz = float(control_hz)
+        self.control_dt = 1.0 / self.control_hz
+        self.max_flight_s = float(max_flight_s)
+        self.invert_180 = bool(invert_180)
+        self.mode = f"rl_{self.tag}"
+
+        model_path = self.model_dir / f"{self.tag}_model.zip"
+        norm_path = self.model_dir / f"{self.tag}_vecnorm.pkl"
+        if not model_path.exists():
+            raise FileNotFoundError(f"RL model not found: {model_path}")
+
+        self.model = PPO.load(str(model_path), device="cpu")
+        self.use_decoupled_x_basis = False
+        st_path = self.model_dir / "train_state.json"
+        if st_path.exists():
+            try:
+                st = json.loads(st_path.read_text(encoding="utf-8"))
+                self.use_decoupled_x_basis = (st.get("action_space") == "x_decoupled_4dof")
+            except Exception:
+                pass
+        self.is_dict_obs = hasattr(self.model.observation_space, "spaces") and "actor" in self.model.observation_space.spaces
+        self.obs_frame_dim = 22
+        if self.is_dict_obs:
+            actor_dim = int(self.model.observation_space["actor"].shape[0])
+            self.critic_dim = int(self.model.observation_space["critic"].shape[0])
+            self.obs_stack = max(1, actor_dim // self.obs_frame_dim)
+        else:
+            self.critic_dim = 0
+            self.obs_stack = 1
+        self.obs_history: deque = deque(maxlen=self.obs_stack)
+
+        self.obs_rms = None
+        self.clip_obs = 10.0
+        self.epsilon = 1e-8
+        if norm_path.exists():
+            with norm_path.open("rb") as f:
+                vn = pickle.load(f)
+            if hasattr(vn, "obs_rms") and vn.obs_rms is not None:
+                self.obs_rms = vn.obs_rms
+                self.clip_obs = float(getattr(vn, "clip_obs", 10.0))
+                self.epsilon = float(getattr(vn, "epsilon", 1e-8))
+
+        self.vision = FastPinholeVision(camera_settings())
+        self.servos = DigitalServoBank330Hz(self.link_cfg)
+        self.mcu = self  # Compatibility shim for HUD reading controller.mcu.servos.actual_deg
+        self.imu_spi = Stm32ImuSpiReceiver(
+            delay_ms=0.0,
+            jitter_ms=0.0,
+            dlpf_hz=50.0,
+            seed=self.seed ^ 0x535049,
+        )
+        self.reset()
+
+    def reset(self):
+        self.servos = DigitalServoBank330Hz(self.link_cfg)
+        self.imu_spi.reset()
+        uart_delay_ms = float(self.link_cfg.get("link_delay_ms", 5.0))
+        uart_jitter_ms = float(self.link_cfg.get("link_jitter_ms", 1.5))
+        imu_spi_ms = float(self.link_cfg.get("imu_delay_ms", 3.5))
+        self.imu_uplink_delay_s = (imu_spi_ms + uart_delay_ms) / 1000.0
+        self.cmd_delay_s = uart_delay_ms / 1000.0
+        self.cmd_jitter_s = uart_jitter_ms / 1000.0
+        self.cmd_drop_prob = float(self.link_cfg.get("drop_probability", 0.0))
+
+        self.imu_packet_queue = deque()
+        self.action_queue = deque()
+        self._rng = np.random.default_rng(self.seed ^ 0x524C3344)
+
+        self.vision.reset(
+            seed=self.seed ^ 0x564953,
+            fps=80.0,
+            base_delay_ms=12.0,
+            detect_load_ms=6.0,
+            uart_delay_ms=0.0,
+            pixel_jitter_px=float(self.link_cfg.get("vision_pixel_jitter_px", 1.5)),
+            dropout_prob=float(self.link_cfg.get("vision_dropout_prob", 0.03)),
+            cam_pitch_off_deg=0.0,
+            cam_yaw_off_deg=0.0,
+            invert_180=self.invert_180,
+        )
+        self.prev_action = np.zeros(4, dtype=np.float64)
+        self._last_target_deg = np.zeros(4, dtype=np.float64)
+        self.last_gyro = np.zeros(3, dtype=np.float64)
+        self.last_accel = np.zeros(3, dtype=np.float64)
+        self.last_g_body = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        self.last_vis = dict(detected=0.0, dx=0.0, dy=0.0, vdx=0.0, vdy=0.0, r_norm=0.0, age_norm=1.0)
+        self.obs_history.clear()
+        self.frozen_on_impact = False
+        self._next_ctrl_t = 0.0
+        self._body_id = None
+        self._green_world = None
+        self._rail_slider_id = None
+
+    def _init_model_ids(self, m, d):
+        if self._body_id is not None:
+            return
+        self._body_id = m.body("base_link").id
+        sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "base_green_light_center")
+        if sid >= 0:
+            self._green_world = d.site_xpos[sid].copy()
+        else:
+            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "base_landing_plate")
+            self._green_world = d.geom_xpos[gid].copy() if gid >= 0 else np.array([0.0, 12.0, 1.5])
+        self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "launch_rail_slider_slide")
+        R_init = d.xmat[self._body_id].reshape(3, 3)
+        self.last_g_body = R_init.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+    def _normalize_array(self, arr: np.ndarray, rms) -> np.ndarray:
+        if rms is None:
+            return arr.astype(np.float32)
+        mean = np.asarray(rms.mean, dtype=np.float64)
+        var = np.asarray(rms.var, dtype=np.float64)
+        normed = (arr.astype(np.float64) - mean) / np.sqrt(var + self.epsilon)
+        return np.clip(normed, -self.clip_obs, self.clip_obs).astype(np.float32)
+
+    def _build_policy_input(self, sim_time_s: float, on_rail: bool):
+        frame = self._build_obs(sim_time_s, on_rail)
+        if not self.obs_history:
+            for _ in range(self.obs_stack):
+                self.obs_history.append(frame.copy())
+        else:
+            self.obs_history.append(frame)
+
+        if self.is_dict_obs:
+            actor_raw = np.concatenate(list(self.obs_history), axis=0).astype(np.float32)
+            actor_rms = self.obs_rms.get("actor") if isinstance(self.obs_rms, dict) else None
+            actor_norm = self._normalize_array(actor_raw, actor_rms)
+            # Critic input is unused by Actor during inference; pass zeros (100% Sim2Real!)
+            critic_dummy = np.zeros(self.critic_dim, dtype=np.float32)
+            return {"actor": actor_norm, "critic": critic_dummy}
+        return self._normalize_array(frame, self.obs_rms)
+
+    def _build_obs(self, sim_time_s: float, on_rail: bool) -> np.ndarray:
+        g_body = self.last_g_body
+        v = self.last_vis
+        obs = np.array([
+            np.clip(self.last_gyro[0] / 5.0, -5.0, 5.0),
+            np.clip(self.last_gyro[1] / 5.0, -5.0, 5.0),
+            np.clip(self.last_gyro[2] / 5.0, -5.0, 5.0),
+            np.clip(self.last_accel[0] / 30.0, -5.0, 5.0),
+            np.clip(self.last_accel[1] / 30.0, -5.0, 5.0),
+            np.clip(self.last_accel[2] / 30.0, -5.0, 5.0),
+            g_body[0], g_body[1], g_body[2],
+            v["detected"],
+            v["dx"], v["dy"],
+            v["vdx"], v["vdy"],
+            v["r_norm"],
+            v["age_norm"],
+            self.prev_action[0], self.prev_action[1], self.prev_action[2], self.prev_action[3],
+            np.clip(float(sim_time_s) / self.max_flight_s, 0.0, 1.5),
+            1.0 if on_rail else 0.0,
+        ], dtype=np.float32)
+        return obs
+
+    def freeze_on_impact(self):
+        """Freeze RL policy inference and center fins cleanly after first impact."""
+        self.frozen_on_impact = True
+        self.action_queue.clear()
+        self.prev_action = np.zeros(4, dtype=np.float64)
+        self._last_target_deg = np.zeros(4, dtype=np.float64)
+        self.servos.set_command_deg(self._last_target_deg)
+
+    def step(self, m, d, sim_time_s: float, dt_s: float, imu_row=None):
+        self._init_model_ids(m, d)
+        t_cur = float(sim_time_s)
+        if self.frozen_on_impact:
+            self._last_target_deg = np.zeros(4, dtype=np.float64)
+            self.servos.set_command_deg(self._last_target_deg)
+            fin_deg = self.servos.step(t_cur, float(dt_s))
+            return np.radians(fin_deg)
+
+        # Estimate on-rail state from slider position or early flight time
+        on_rail = False
+        if self._rail_slider_id is not None and self._rail_slider_id >= 0:
+            qadr = int(m.jnt_qposadr[self._rail_slider_id])
+            on_rail = bool(d.qpos[qadr] < 0.495 and t_cur < 0.25)
+
+        # 1. Push IMU sample through 50 Hz DLPF + SPI + Uplink UART delay buffer
+        if imu_row is not None:
+            g_raw = np.asarray(imu_row.get("imu_gyro_rad_s", imu_row.get("gyro_rad_s", [0.0, 0.0, 0.0])), dtype=np.float64)
+            a_raw = np.asarray(imu_row.get("imu_accel_m_s2", imu_row.get("accel_m_s2", [0.0, 0.0, 0.0])), dtype=np.float64)
+            self.imu_spi.push(t_cur, g_raw)
+            g_filt = self.imu_spi.poll(t_cur)
+            if g_filt is None:
+                g_filt = g_raw
+            R_now = d.xmat[self._body_id].reshape(3, 3)
+            g_b = R_now.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            jit_u = float(self._rng.uniform(-self.cmd_jitter_s, self.cmd_jitter_s)) if self.cmd_jitter_s > 0.0 else 0.0
+            self.imu_packet_queue.append((t_cur + max(0.0, self.imu_uplink_delay_s + jit_u), g_filt, a_raw, g_b))
+
+        while self.imu_packet_queue and self.imu_packet_queue[0][0] <= t_cur + 1e-12:
+            _, g_rx, a_rx, gb_rx = self.imu_packet_queue.popleft()
+            self.last_gyro = g_rx
+            self.last_accel = a_rx
+            self.last_g_body = gb_rx
+
+        # 2. Update analytic pinhole vision (same observation model as RL training)
+        pos = d.xpos[self._body_id]
+        xmat = d.xmat[self._body_id].reshape(3, 3)
+        self.last_vis = self.vision.step(t_cur, pos, xmat, self._green_world)
+
+        # 3. Run 50 Hz RL PPO policy inference
+        if t_cur + 1e-9 >= self._next_ctrl_t:
+            self._next_ctrl_t += self.control_dt
+            obs_in = self._build_policy_input(t_cur, on_rail)
+            act, _ = self.model.predict(obs_in, deterministic=True)
+            act = np.clip(np.asarray(act, dtype=np.float64).reshape(4), -1.0, 1.0)
+            self.prev_action = act.copy()
+            if self.cmd_drop_prob <= 0.0 or float(self._rng.random()) >= self.cmd_drop_prob:
+                jit = float(self._rng.uniform(-self.cmd_jitter_s, self.cmd_jitter_s)) if self.cmd_jitter_s > 0.0 else 0.0
+                self.action_queue.append((t_cur + max(0.0, self.cmd_delay_s + jit), act.copy()))
+
+        # 4. Deliver arrived downlink commands to 330 Hz servos
+        while self.action_queue and self.action_queue[0][0] <= t_cur + 1e-12:
+            _, cmd_act = self.action_queue.popleft()
+            fin_norm = decoupled_action_to_fins(cmd_act) if self.use_decoupled_x_basis else cmd_act
+            self._last_target_deg = fin_norm * self.servos.limit_deg
+            self.servos.set_command_deg(self._last_target_deg)
+
+        if on_rail:
+            self._last_target_deg = np.zeros(4, dtype=np.float64)
+            self.servos.set_command_deg(self._last_target_deg)
+
+        fin_deg = self.servos.step(t_cur, float(dt_s))
+        return np.radians(fin_deg)
+
+    def telemetry(self) -> dict:
+        return dict(
+            ctrl_mode=self.mode,
+            mcu_state=f"RL_PPO({self.tag})",
+            mcu_fin_target_deg=self._last_target_deg.tolist(),
+            servo_actual_deg=self.servos.actual_deg.tolist(),
+            vision_detected=bool(self.last_vis["detected"] > 0.5),
+            vision_yaw_deg=round(float(self.last_vis["dx"]) * 35.0, 2),
+            vision_pitch_deg=round(float(self.last_vis["dy"]) * 25.0, 2),
+        )
+
+    def summary(self) -> dict:
+        return dict(
+            mode=self.mode,
+            model_dir=str(self.model_dir),
+            tag=self.tag,
+            control_hz=self.control_hz,
+        )
+
+    def live_state(self, sim_time_s: float = 0.0) -> dict:
+        return dict(sim_time_s=float(sim_time_s), mode=self.mode, model_dir=str(self.model_dir))
+
+    def apply_live_config(self, cfg: dict):
+        pass

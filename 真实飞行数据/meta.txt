@@ -1,0 +1,22 @@
+# fly_LicheeRV data session
+session=1
+wall=1970-01-01 00:01:34.740
+uptime_s=94
+trigger_mono_us=94725221
+mode=trigger
+preroll_ms=3000
+postroll_ms=2000
+max_seconds=30
+mcu_stream=0
+build=Nov 21 2026 18:19:14
+cfg uart_dev=/dev/ttyS1 fmt=binary rate=50Hz tx=1 track=1 detect=1 stride=1 steps=1 record=1 osd=1
+close_reason=landed
+close_mono_us=105580205
+land_mono_us=103542800
+rows_frames=793
+rows_mcu=0
+dropped=0
+video=video.avi
+video_frames=694
+video_first_avi=0
+video_last_avi=693
