@@ -408,8 +408,12 @@ def main():
     )
     if device.type == "cuda" and (not args.no_compile) and args.n_envs >= 1024:
         try:
-            env._compute_aero_wrench = torch.compile(env._compute_aero_wrench, mode="default")
-            print("[GPU Engine] torch.compile enabled on 32-panel nonlinear aero kernel (first rollout warms up ~15s).", flush=True)
+            if args.backend == "warp":
+                env.enable_fast_compile()
+                print("[GPU Engine] Warp fused @wp.kernel aero + torch.compile 1ms servo/IMU/vision enabled.", flush=True)
+            else:
+                env._compute_aero_wrench = torch.compile(env._compute_aero_wrench, mode="default")
+                print("[GPU Engine] torch.compile enabled on 32-panel nonlinear aero kernel (first rollout warms up ~15s).", flush=True)
         except Exception as e:
             print(f"[GPU Engine] torch.compile skipped ({e}); running eager CUDA.", flush=True)
 

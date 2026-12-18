@@ -609,6 +609,8 @@ class GpuDartVecEnv:
         if self.backend == "warp":
             self._init_warp_backend()
         self._alloc_buffers()
+        if self.backend == "warp":
+            self._init_warp_fused_kernels()
         self.reset_all()
 
     def _alloc_buffers(self):
@@ -866,14 +868,21 @@ class GpuDartVecEnv:
         self._warp_first_contact_time = torch.full((self.num_envs,), -1.0, device=self.device, dtype=self.dtype)
         self._warp_first_contact_code = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self._warp_first_contact_other = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
-        try:
-            from warp_aero_kernel import WarpAeroKernel
-            self._compute_aero_wrench = WarpAeroKernel(self)
-        except Exception:
-            pass
+        self._warp_substep_kernels = None
         # Reset writes sampled body parameters and recomputes derived constants.
         print(f"[Warp Backend] nworld={self.num_envs} nconmax={self.warp_nconmax} njmax={self.warp_njmax}; "
               f"geom={ngeom} (simplified collision); native per-world body_dynamics DR enabled", flush=True)
+
+    def _init_warp_fused_kernels(self):
+        try:
+            from warp_aero_kernel import WarpAeroKernel
+            from warp_substep_kernels import WarpSubstepKernels
+            self._compute_aero_wrench = WarpAeroKernel(self)
+            self._warp_substep_kernels = WarpSubstepKernels(self)
+        except Exception as exc:
+            import traceback
+            print(f"[Warp Backend WARNING] Failed to init fused Warp kernels: {exc}", flush=True)
+            traceback.print_exc()
 
     def _warp_reset_ids(self, env_ids: torch.Tensor):
         """Copy the parent env's freshly reset state into Warp for these env ids."""
@@ -2085,6 +2094,128 @@ class GpuDartVecEnv:
         critic_obs = torch.cat((actor_obs, priv), dim=-1)
         return {"actor": actor_obs, "critic": critic_obs}
 
+    def enable_fast_compile(self):
+        """No-op when fused Warp @wp.kernel substep kernels are active (zero Dynamo graph breaks)."""
+        return
+
+    @torch.no_grad()
+    def _substep_servo_1ms(self, alive: torch.Tensor) -> torch.Tensor:
+        """1ms downlink command delivery + 330 Hz PWM + slew rate + 1st-order servo lag."""
+        t_s = self.sim_time
+        t_ms = self.step_ms
+        b_idx = self.b_idx
+        dt_t = self.dtype
+        pwm_dt = self.servo_pwm_period_s
+
+        cur_c_slot = t_ms % self.cmd_ring_len
+        c_arr = alive & self.cmd_ring_valid[b_idx, cur_c_slot]
+        arr_act = self.cmd_ring_act[b_idx, cur_c_slot]
+        fin_norm = decoupled_action_to_fins_t(arr_act)
+        target_deg = torch.where(self.rail_on[:, None], torch.zeros_like(fin_norm), fin_norm * self.servo_lim_deg[:, None])
+        self.servo_cmd_deg = torch.where(c_arr[:, None], target_deg.clamp(-self.servo_lim_deg[:, None], self.servo_lim_deg[:, None]), self.servo_cmd_deg)
+        self.cmd_ring_valid[b_idx, cur_c_slot] = torch.where(c_arr, torch.zeros_like(c_arr), self.cmd_ring_valid[b_idx, cur_c_slot])
+
+        if self.backend == "warp":
+            if self.link_diagnostics is not None:
+                self.link_diagnostics["command_rx"] += c_arr.long()
+            self.cmd_last_valid_ms = torch.where(c_arr, t_ms, self.cmd_last_valid_ms)
+            expired = alive & ((t_ms - self.cmd_last_valid_ms).to(dt_t) >= self.cmd_watchdog_ms)
+            self.cmd_watchdog_trips += (expired & ~self.cmd_watchdog_active).long()
+            self.cmd_watchdog_active = torch.where(alive, expired, self.cmd_watchdog_active)
+            self.servo_cmd_deg = torch.where(expired[:, None], torch.zeros_like(self.servo_cmd_deg), self.servo_cmd_deg)
+
+        pwm_hit = alive & ((t_s + 1e-9) >= self.servo_next_pwm_t)
+        if self.link_diagnostics is not None:
+            self.link_diagnostics["pwm"] += pwm_hit.long()
+        db_ok = (self.servo_cmd_deg - self.servo_latched_deg).abs() >= 0.15
+        self.servo_latched_deg = torch.where(pwm_hit[:, None] & db_ok, self.servo_cmd_deg, self.servo_latched_deg)
+        self.servo_next_pwm_t = torch.where(pwm_hit, self.servo_next_pwm_t + pwm_dt, self.servo_next_pwm_t)
+        max_step = (self.servo_rate_deg_s * self.dt)[:, None]
+        diff = (self.servo_latched_deg - self.servo_rl_deg).clamp(-max_step, max_step)
+        self.servo_rl_deg = torch.where(alive[:, None], self.servo_rl_deg + diff, self.servo_rl_deg)
+        new_act_deg = (self.servo_actual_deg + self.servo_lag_alpha[:, None] * (self.servo_rl_deg - self.servo_actual_deg)).clamp(-self.servo_lim_deg[:, None], self.servo_lim_deg[:, None])
+        self.servo_actual_deg = torch.where(alive[:, None], new_act_deg, self.servo_actual_deg)
+        return self.fin_neutral_rad + self.servo_actual_deg * (math.pi / 180.0)
+
+    @torch.no_grad()
+    def _substep_sensors_1ms(self, alive: torch.Tensor, accel_b_true: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """1ms 200Hz IMU + 80Hz pinhole vision + 1kHz nose-tip closest approach & red-zone."""
+        B = self.num_envs
+        dev, dt_t = self.device, self.dtype
+        b_idx = self.b_idx
+
+        R_now = _quat_to_mat_t(self.q_bw)
+        x_base_now = self.x_com - torch.bmm(R_now, self.c_tot.unsqueeze(-1)).squeeze(-1)
+
+        imu_tick = alive & ((self.sim_time + 1e-9) >= self.imu_next_t)
+        self.imu_next_t = torch.where(imu_tick, self.imu_next_t + 0.005, self.imu_next_t)
+        if self.link_diagnostics is not None:
+            self.link_diagnostics["imu"] += imu_tick.long()
+        g_meas = self.omega_b
+        a_meas = accel_b_true
+        if self.imu_noise_enabled:
+            g_meas = g_meas + self._randn((B, 3)) * self.imu_gyro_sigma
+            a_meas = a_meas + self._randn((B, 3)) * self.imu_accel_sigma
+        if self.backend == "warp":
+            g_meas = g_meas + self._imu_gyro_bias_t
+            a_meas = a_meas + self._imu_accel_bias_t
+        g_meas = g_meas.clamp(-self.imu_gyro_lim, self.imu_gyro_lim)
+        a_meas = a_meas.clamp(-self.imu_accel_lim, self.imu_accel_lim)
+        if self.backend == "warp" and self._imu_quantize_16bit:
+            g_lsb, a_lsb = self.imu_gyro_lim / 32768.0, self.imu_accel_lim / 32768.0
+            g_meas = torch.round(g_meas / g_lsb).clamp(-32768, 32767) * g_lsb
+            a_meas = torch.round(a_meas / a_lsb).clamp(-32768, 32767) * a_lsb
+
+        g_filt_new = torch.where(
+            self.imu_has_filt[:, None],
+            self.imu_filt_gyro + self.imu_dlpf_alpha * (g_meas - self.imu_filt_gyro),
+            g_meas,
+        )
+        self.imu_filt_gyro = torch.where(imu_tick[:, None], g_filt_new, self.imu_filt_gyro)
+        self.imu_has_filt = self.imu_has_filt | imu_tick
+
+        g_b = torch.bmm(R_now.transpose(1, 2), self.g_unit_b).squeeze(-1)
+        if self.domain_randomization and self.curriculum_level > 0.0:
+            g_b = g_b + self._randn((B, 3)) * (0.008 * self.curriculum_level)
+            g_b = g_b / g_b.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+
+        jit_u = (2.0 * torch.rand(B, device=dev, dtype=dt_t, generator=self.gen) - 1.0) * self.cmd_jitter_ms
+        del_u = torch.round((self.imu_uplink_ms + jit_u).clamp(min=0.0) / self.dt_ms).long().clamp(0, self.imu_ring_len - 1)
+        u_slot = (self.step_ms + del_u) % self.imu_ring_len
+        self.imu_ring_gyro[b_idx, u_slot] = torch.where(imu_tick[:, None], self.imu_filt_gyro, self.imu_ring_gyro[b_idx, u_slot])
+        self.imu_ring_accel[b_idx, u_slot] = torch.where(imu_tick[:, None], a_meas, self.imu_ring_accel[b_idx, u_slot])
+        self.imu_ring_gb[b_idx, u_slot] = torch.where(imu_tick[:, None], g_b, self.imu_ring_gb[b_idx, u_slot])
+        self.imu_ring_valid[b_idx, u_slot] = self.imu_ring_valid[b_idx, u_slot] | imu_tick
+
+        cur_u_slot = self.step_ms % self.imu_ring_len
+        u_arr = alive & self.imu_ring_valid[b_idx, cur_u_slot]
+        self.last_gyro = torch.where(u_arr[:, None], self.imu_ring_gyro[b_idx, cur_u_slot], self.last_gyro)
+        self.last_accel = torch.where(u_arr[:, None], self.imu_ring_accel[b_idx, cur_u_slot], self.last_accel)
+        self.last_g_body = torch.where(u_arr[:, None], self.imu_ring_gb[b_idx, cur_u_slot], self.last_g_body)
+        self.imu_ring_valid[b_idx, cur_u_slot] = torch.where(u_arr, torch.zeros_like(u_arr), self.imu_ring_valid[b_idx, cur_u_slot])
+
+        if self.backend == "warp":
+            self._step_vision_all(self.sim_time, self.step_ms, x_base_now, R_now, active=alive)
+        else:
+            self._step_vision_all(self.sim_time, self.step_ms, x_base_now, R_now)
+
+        free_now = alive & (~self.rail_on)
+        nose_sub = x_base_now + torch.bmm(R_now, self.nose_off_exp).squeeze(-1)
+        rel_sub = nose_sub - self.landing_target_world.unsqueeze(0)
+        d_sub = rel_sub.norm(dim=-1)
+        better = free_now & (d_sub < self.min_dist)
+        self.min_dist = torch.where(better, d_sub, self.min_dist)
+        self.closest_rel_xyz = torch.where(better[:, None], rel_sub, self.closest_rel_xyz)
+        in_red = (
+            free_now
+            & ((nose_sub[:, 0] - self.landing_target_world[0]).abs() <= 0.48)
+            & ((nose_sub[:, 1] - (self.landing_target_world[1] + 0.03)).abs() <= 0.16)
+            & (nose_sub[:, 2] >= 0.87)
+            & (nose_sub[:, 2] <= 1.25)
+        )
+        self.entered_red_zone = self.entered_red_zone | in_red
+        return x_base_now, free_now
+
     @torch.no_grad()
     def step(self, actions: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Advance all B environments by 1 control step (20 ms = 20 x 1 ms physics substeps).
@@ -2121,40 +2252,12 @@ class GpuDartVecEnv:
         tgt_y = float(self.target_world[1])
 
         # ZERO CPU-GPU syncs inside the 20-substep physics loop!
+        use_wp_sub = (self.backend == "warp") and (self._warp_substep_kernels is not None) and (self.link_diagnostics is None)
         for _ in range(self.n_substeps):
-            t_s = self.sim_time
-            t_ms = self.step_ms
-
-            # 1. Deliver arrived downlink fin actions -> 330 Hz servo bank (branchless)
-            cur_c_slot = t_ms % self.cmd_ring_len
-            c_arr = alive & self.cmd_ring_valid[b_idx, cur_c_slot]
-            arr_act = self.cmd_ring_act[b_idx, cur_c_slot]
-            fin_norm = decoupled_action_to_fins_t(arr_act)
-            target_deg = torch.where(self.rail_on[:, None], torch.zeros_like(fin_norm), fin_norm * self.servo_lim_deg[:, None])
-            self.servo_cmd_deg = torch.where(c_arr[:, None], target_deg.clamp(-self.servo_lim_deg[:, None], self.servo_lim_deg[:, None]), self.servo_cmd_deg)
-            self.cmd_ring_valid[b_idx, cur_c_slot] = torch.where(c_arr, torch.zeros_like(c_arr), self.cmd_ring_valid[b_idx, cur_c_slot])
-
-            if self.backend == "warp":
-                if self.link_diagnostics is not None:
-                    self.link_diagnostics["command_rx"] += c_arr.long()
-                self.cmd_last_valid_ms = torch.where(c_arr, t_ms, self.cmd_last_valid_ms)
-                expired = alive & ((t_ms-self.cmd_last_valid_ms).to(dt_t) >= self.cmd_watchdog_ms)
-                self.cmd_watchdog_trips += (expired & ~self.cmd_watchdog_active).long()
-                self.cmd_watchdog_active = torch.where(alive, expired, self.cmd_watchdog_active)
-                self.servo_cmd_deg = torch.where(expired[:,None], torch.zeros_like(self.servo_cmd_deg), self.servo_cmd_deg)
-
-            # 330 Hz PWM latch + 0.15 deg deadband + slew rate + 1st-order lag
-            pwm_hit = alive & ((t_s + 1e-9) >= self.servo_next_pwm_t)
-            if self.link_diagnostics is not None: self.link_diagnostics["pwm"] += pwm_hit.long()
-            db_ok = (self.servo_cmd_deg - self.servo_latched_deg).abs() >= 0.15
-            self.servo_latched_deg = torch.where(pwm_hit[:, None] & db_ok, self.servo_cmd_deg, self.servo_latched_deg)
-            self.servo_next_pwm_t = torch.where(pwm_hit, self.servo_next_pwm_t + pwm_dt, self.servo_next_pwm_t)
-            max_step = (self.servo_rate_deg_s * self.dt)[:, None]
-            diff = (self.servo_latched_deg - self.servo_rl_deg).clamp(-max_step, max_step)
-            self.servo_rl_deg = torch.where(alive[:, None], self.servo_rl_deg + diff, self.servo_rl_deg)
-            new_act_deg = (self.servo_actual_deg + self.servo_lag_alpha[:, None] * (self.servo_rl_deg - self.servo_actual_deg)).clamp(-self.servo_lim_deg[:, None], self.servo_lim_deg[:, None])
-            self.servo_actual_deg = torch.where(alive[:, None], new_act_deg, self.servo_actual_deg)
-            fin_ctrl_rad = self.fin_neutral_rad + self.servo_actual_deg * (math.pi / 180.0)
+            if use_wp_sub:
+                fin_ctrl_rad = self._warp_substep_kernels.step_servo(alive)
+            else:
+                fin_ctrl_rad = self._substep_servo_1ms(alive)
 
             if self.backend == "warp":
                 accel_b_true = self._warp_physics_substep(fin_ctrl_rad, alive)
@@ -2172,7 +2275,7 @@ class GpuDartVecEnv:
                 xc_r, vc_r, w_r, a_rail_b = self._advance_rail_kinematics(on_r)
 
                 # Free-flight 6-DOF aerodynamics + semi-implicit Euler + exact fin hinge compliance
-                wind_w = self._wind_at(t_s)
+                wind_w = self._wind_at(self.sim_time)
                 F_tot_w, tau_com_w, tau_hinge = self._compute_aero_wrench(
                     x_base, R_bw, self.x_com, self.v_com, omega_w, self.omega_b, wind_w, self.fin_q_rad
                 )
@@ -2207,78 +2310,10 @@ class GpuDartVecEnv:
                 self.sim_time = torch.where(alive, self.sim_time + self.dt, self.sim_time)
                 self.step_ms = torch.where(alive, self.step_ms + 1, self.step_ms)
 
-            R_now = _quat_to_mat_t(self.q_bw)
-            x_base_now = self.x_com - torch.bmm(R_now, self.c_tot.unsqueeze(-1)).squeeze(-1)
-
-            # 3. 200 Hz IMU sampling (every 5 ms) -> 50 Hz DLPF -> SPI+UART delay ring (branchless)
-            imu_tick = alive & ((self.sim_time + 1e-9) >= self.imu_next_t)
-            self.imu_next_t = torch.where(imu_tick, self.imu_next_t + 0.005, self.imu_next_t)
-            if self.link_diagnostics is not None: self.link_diagnostics["imu"] += imu_tick.long()
-            g_meas = self.omega_b
-            a_meas = accel_b_true
-            if self.imu_noise_enabled:
-                g_meas = g_meas + self._randn((B, 3)) * self.imu_gyro_sigma
-                a_meas = a_meas + self._randn((B, 3)) * self.imu_accel_sigma
-            if self.backend == "warp":
-                g_meas = g_meas + self._imu_gyro_bias_t
-                a_meas = a_meas + self._imu_accel_bias_t
-            g_meas = g_meas.clamp(-self.imu_gyro_lim, self.imu_gyro_lim)
-            a_meas = a_meas.clamp(-self.imu_accel_lim, self.imu_accel_lim)
-            if self.backend == "warp" and self._imu_quantize_16bit:
-                g_lsb, a_lsb = self.imu_gyro_lim/32768., self.imu_accel_lim/32768.
-                g_meas = torch.round(g_meas/g_lsb).clamp(-32768,32767)*g_lsb
-                a_meas = torch.round(a_meas/a_lsb).clamp(-32768,32767)*a_lsb
-
-            g_filt_new = torch.where(
-                self.imu_has_filt[:, None],
-                self.imu_filt_gyro + self.imu_dlpf_alpha * (g_meas - self.imu_filt_gyro),
-                g_meas,
-            )
-            self.imu_filt_gyro = torch.where(imu_tick[:, None], g_filt_new, self.imu_filt_gyro)
-            self.imu_has_filt = self.imu_has_filt | imu_tick
-
-            g_b = torch.bmm(R_now.transpose(1, 2), self.g_unit_b).squeeze(-1)
-            if self.domain_randomization and self.curriculum_level > 0.0:
-                g_b = g_b + self._randn((B, 3)) * (0.008 * self.curriculum_level)
-                g_b = g_b / g_b.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-
-            jit_u = (2.0 * torch.rand(B, device=dev, dtype=dt_t, generator=self.gen) - 1.0) * self.cmd_jitter_ms
-            del_u = torch.round((self.imu_uplink_ms + jit_u).clamp(min=0.0) / self.dt_ms).long().clamp(0, self.imu_ring_len - 1)
-            u_slot = (self.step_ms + del_u) % self.imu_ring_len
-            self.imu_ring_gyro[b_idx, u_slot] = torch.where(imu_tick[:, None], self.imu_filt_gyro, self.imu_ring_gyro[b_idx, u_slot])
-            self.imu_ring_accel[b_idx, u_slot] = torch.where(imu_tick[:, None], a_meas, self.imu_ring_accel[b_idx, u_slot])
-            self.imu_ring_gb[b_idx, u_slot] = torch.where(imu_tick[:, None], g_b, self.imu_ring_gb[b_idx, u_slot])
-            self.imu_ring_valid[b_idx, u_slot] = self.imu_ring_valid[b_idx, u_slot] | imu_tick
-
-            cur_u_slot = self.step_ms % self.imu_ring_len
-            u_arr = alive & self.imu_ring_valid[b_idx, cur_u_slot]
-            self.last_gyro = torch.where(u_arr[:, None], self.imu_ring_gyro[b_idx, cur_u_slot], self.last_gyro)
-            self.last_accel = torch.where(u_arr[:, None], self.imu_ring_accel[b_idx, cur_u_slot], self.last_accel)
-            self.last_g_body = torch.where(u_arr[:, None], self.imu_ring_gb[b_idx, cur_u_slot], self.last_g_body)
-            self.imu_ring_valid[b_idx, cur_u_slot] = torch.where(u_arr, torch.zeros_like(u_arr), self.imu_ring_valid[b_idx, cur_u_slot])
-
-            # 4. 80 Hz Pinhole Vision update (branchless)
-            if self.backend == "warp":
-                self._step_vision_all(self.sim_time, self.step_ms, x_base_now, R_now, active=alive)
+            if use_wp_sub:
+                x_base_now, free_now = self._warp_substep_kernels.step_sensors(alive, accel_b_true)
             else:
-                self._step_vision_all(self.sim_time, self.step_ms, x_base_now, R_now)
-
-            # 5. 1 kHz nose-tip closest approach & branchless oriented-box collision check
-            free_now = alive & (~self.rail_on)
-            nose_sub = x_base_now + torch.bmm(R_now, self.nose_off_exp).squeeze(-1)
-            rel_sub = nose_sub - self.landing_target_world.unsqueeze(0)
-            d_sub = rel_sub.norm(dim=-1)
-            better = free_now & (d_sub < self.min_dist)
-            self.min_dist = torch.where(better, d_sub, self.min_dist)
-            self.closest_rel_xyz = torch.where(better[:, None], rel_sub, self.closest_rel_xyz)
-            in_red = (
-                free_now
-                & ((nose_sub[:, 0] - self.landing_target_world[0]).abs() <= 0.48)
-                & ((nose_sub[:, 1] - (self.landing_target_world[1] + 0.03)).abs() <= 0.16)
-                & (nose_sub[:, 2] >= 0.87)
-                & (nose_sub[:, 2] <= 1.25)
-            )
-            self.entered_red_zone = self.entered_red_zone | in_red
+                x_base_now, free_now = self._substep_sensors_1ms(alive, accel_b_true)
 
             if self.backend == "warp":
                 term_code, base_upper_hit = self._warp_contact_termination(
