@@ -768,7 +768,7 @@ class DartGlideEnv(gym.Env):
         r_prog = 0.8 * float(step_info["prev_dist_to_target"] - step_info["dist_to_target"])
 
         # 2. Two-phase boosted velocity-ray alignment onto top assembly
-        is_ascent_blind = (float(step_info.get("vel_z", 0.0)) > 0.0) and (not step_info["vision_detected"])
+        is_ascent_blind = float(step_info.get("vel_z", 0.0)) > 0.0
         d_perp = float(step_info.get("d_perp_m", 5.0))
         d_lat = float(step_info.get("d_lat_m", 5.0))
         if is_ascent_blind:
@@ -780,15 +780,13 @@ class DartGlideEnv(gym.Env):
             near_w = 1.0 + 1.5 * math.exp(-dist_now / 5.0)
             r_align = near_w * (0.55 * math.exp(-d_perp / 0.30) + 1.15 * math.exp(-d_lat / 0.12))
 
-        # 3. Sim2Real terminal vision reward: keep green beacon continuously inside the real
-        # camera FOV on its natural lower-half top-plate sight band (dy in [-0.83, -0.27]),
-        # while tightly regulating horizontal centering (dx -> 0) and lateral LOS rate (vdx -> 0).
-        if step_info["vision_detected"]:
+        # 3. Sim2Real terminal vision reward (DESCENT ONLY, bounded weight 0.35/step)
+        if step_info["vision_detected"] and (not is_ascent_blind):
             vdx = float(step_info.get("vis_vdx", 0.0))
             vdy = float(step_info.get("vis_vdy", 0.0))
             dy_err = max(0.0, abs(float(step_info["vis_dy"]) + 0.55) - 0.28)
             r_vis = (
-                1.2
+                0.35
                 * math.exp(-10.0 * (float(step_info["vis_dx"]) ** 2) - 8.0 * (dy_err * dy_err))
                 * math.exp(-1.5 * (vdx * vdx) - 0.5 * (vdy * vdy))
             )
@@ -828,18 +826,16 @@ class DartGlideEnv(gym.Env):
                 # high-reward comfort zone on the base. Keep identical with
                 # gpu_dart_env.py and ship_launch_trial.py.
                 r_close = (
-                    110.0 * math.exp(-0.5 * (d_min / 0.20) ** 2)
-                    + 45.0 * math.exp(-0.5 * (d_min / 0.50) ** 2)
+                    180.0 * math.exp(-0.5 * (d_min / 0.20) ** 2)
+                    + 60.0 * math.exp(-0.5 * (d_min / 0.50) ** 2)
                 )
                 if term == "hit_base":
                     if self._base_reward_branch(step_info) == "upper_impact":
-                        r_term = 15.0 + r_close      # red box: small tier bonus
+                        r_term = 20.0 + r_close      # red box: small tier bonus
                     else:
-                        r_term = -10.0 + r_close     # green lower base
+                        r_term = -5.0 + r_close      # green lower base
                 else:
-                    # Failed terminal outcomes (hit_ground / overshot / timeout) stay
-                    # non-positive; moderated cliff avoids scaring policy from lifting onto plate.
-                    r_term = -15.0 - 15.0 * min(d_min, 5.0)
+                    r_term = -40.0 - 30.0 * min(d_min, 5.0)
 
         if term is not None:
             # A terminal step only carries the terminal score.  In particular the
@@ -995,8 +991,8 @@ class DartGlideEnv(gym.Env):
         rel_vec = self.target_world - nose_pos
         v_hat = vel / max(spd, 1e-6)
         vel_align_cos = float(np.dot(v_hat, rel_vec / max(dist, 1e-6))) if spd > 0.5 else 0.0
-        t_go = min(0.45, max(0.0, dist / max(spd, 4.0)))
-        z_lead = min(0.40, 0.5 * 5.5 * t_go * t_go) if float(vel[2]) <= 0.0 else 0.0
+        t_go = min(0.35, max(0.0, dist / max(spd, 4.0)))
+        z_lead = min(0.28, 0.5 * 4.5 * t_go * t_go) if float(vel[2]) <= 0.0 else 0.0
         rel_aim = rel_vec.copy()
         rel_aim[2] += z_lead
         proj = max(0.0, float(np.dot(rel_aim, v_hat)))
