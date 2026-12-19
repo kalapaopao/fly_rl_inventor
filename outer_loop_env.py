@@ -97,7 +97,7 @@ class OuterLoopGuidedEnv:
         self.last_outer_cmd = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)
 
     def set_curriculum(self, level: float):
-        self.env.set_curriculum(level)
+        self.env.set_curriculum_level(level)
 
     def _make_inner_frame(self, ids: torch.Tensor, cmd_norm: torch.Tensor) -> torch.Tensor:
         e = self.env

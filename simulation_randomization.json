@@ -142,13 +142,13 @@
     "randomization_enabled": true,
     "distance_matched": true,
     "ref_radius_m": 25.0,
-    "ref_speed_m_s": 18.17,
+    "ref_speed_m_s": 18.52,
     "slope_m_s_per_m": 0.4614,
     "scatter_m_s": 0.2,
-    "value_m_s": 18.17,
+    "value_m_s": 18.52,
     "range_m_s": [
-      16.95,
-      19.35
+      17.3,
+      19.7
     ],
     "stroke_m": 0.5
   },
