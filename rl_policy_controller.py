@@ -45,41 +45,90 @@ class RlPolicyFlightLoop:
         self.invert_180 = bool(invert_180)
         self.mode = f"rl_{self.tag}"
 
+        self.is_hierarchical = False
+        hier_path = self.model_dir / f"{self.tag}_outer_loop.pt"
         model_path = self.model_dir / f"{self.tag}_model.zip"
         norm_path = self.model_dir / f"{self.tag}_vecnorm.pkl"
-        if not model_path.exists():
-            raise FileNotFoundError(f"RL model not found: {model_path}")
+        if hier_path.exists() and (not model_path.exists()):
+            self.is_hierarchical = True
+            self.use_decoupled_x_basis = True
+            self.is_dict_obs = True
+            self.obs_frame_dim = 22
+            outer_ckpt = torch.load(str(hier_path), map_location="cpu")
+            inner_path = Path(outer_ckpt["inner_ckpt"])
+            if not inner_path.exists():
+                inner_path = self.model_dir.parent / inner_path.parent.name / inner_path.name
+            inner_ckpt = torch.load(str(inner_path), map_location="cpu")
 
-        self.model = PPO.load(str(model_path), device="cpu")
-        self.use_decoupled_x_basis = False
-        st_path = self.model_dir / "train_state.json"
-        if st_path.exists():
-            try:
-                st = json.loads(st_path.read_text(encoding="utf-8"))
-                self.use_decoupled_x_basis = (st.get("action_space") == "x_decoupled_4dof")
-            except Exception:
-                pass
-        self.is_dict_obs = hasattr(self.model.observation_space, "spaces") and "actor" in self.model.observation_space.spaces
-        self.obs_frame_dim = 22
-        if self.is_dict_obs:
-            actor_dim = int(self.model.observation_space["actor"].shape[0])
-            self.critic_dim = int(self.model.observation_space["critic"].shape[0])
-            self.obs_stack = max(1, actor_dim // self.obs_frame_dim)
-        else:
+            self.obs_stack = int(outer_ckpt.get("obs_stack", 10))
             self.critic_dim = 0
-            self.obs_stack = 1
-        self.obs_history: deque = deque(maxlen=self.obs_stack)
+            self.obs_history: deque = deque(maxlen=self.obs_stack)
+            self._outer_net = torch.nn.Sequential(
+                torch.nn.Linear(int(outer_ckpt["actor_dim"]), 128),
+                torch.nn.Tanh(),
+                torch.nn.Linear(128, 128),
+                torch.nn.Tanh(),
+            )
+            self._outer_head = torch.nn.Linear(128, 2)
+            self._outer_net.load_state_dict(outer_ckpt["policy_net_state_dict"])
+            self._outer_head.load_state_dict(outer_ckpt["action_net_state_dict"])
+            self._outer_net.eval(); self._outer_head.eval()
+            self._outer_mean = outer_ckpt["actor_mean"].numpy().astype(np.float64)
+            self._outer_std = np.sqrt(outer_ckpt["actor_var"].numpy().astype(np.float64) + 1e-8)
 
-        self.obs_rms = None
-        self.clip_obs = 10.0
-        self.epsilon = 1e-8
-        if norm_path.exists():
-            with norm_path.open("rb") as f:
-                vn = pickle.load(f)
-            if hasattr(vn, "obs_rms") and vn.obs_rms is not None:
-                self.obs_rms = vn.obs_rms
-                self.clip_obs = float(getattr(vn, "clip_obs", 10.0))
-                self.epsilon = float(getattr(vn, "epsilon", 1e-8))
+            self._inner_stack = int(inner_ckpt.get("obs_stack", 6))
+            self._inner_frame_dim = int(inner_ckpt.get("obs_frame_dim", 15))
+            self._inner_history: deque = deque(maxlen=self._inner_stack)
+            self._inner_net = torch.nn.Sequential(
+                torch.nn.Linear(int(inner_ckpt["actor_dim"]), 128),
+                torch.nn.Tanh(),
+                torch.nn.Linear(128, 128),
+                torch.nn.Tanh(),
+            )
+            self._inner_head = torch.nn.Linear(128, 4)
+            self._inner_net.load_state_dict(inner_ckpt["policy_net_state_dict"])
+            self._inner_head.load_state_dict(inner_ckpt["action_net_state_dict"])
+            self._inner_net.eval(); self._inner_head.eval()
+            self._inner_mean = inner_ckpt["actor_mean"].numpy().astype(np.float64)
+            self._inner_std = np.sqrt(inner_ckpt["actor_var"].numpy().astype(np.float64) + 1e-8)
+            self.model = None
+            self.obs_rms = None
+            self.clip_obs = 10.0
+            self.epsilon = 1e-8
+        else:
+            if not model_path.exists():
+                raise FileNotFoundError(f"RL model not found: {model_path}")
+
+            self.model = PPO.load(str(model_path), device="cpu")
+            self.use_decoupled_x_basis = False
+            st_path = self.model_dir / "train_state.json"
+            if st_path.exists():
+                try:
+                    st = json.loads(st_path.read_text(encoding="utf-8"))
+                    self.use_decoupled_x_basis = (st.get("action_space") == "x_decoupled_4dof")
+                except Exception:
+                    pass
+            self.is_dict_obs = hasattr(self.model.observation_space, "spaces") and "actor" in self.model.observation_space.spaces
+            self.obs_frame_dim = 22
+            if self.is_dict_obs:
+                actor_dim = int(self.model.observation_space["actor"].shape[0])
+                self.critic_dim = int(self.model.observation_space["critic"].shape[0])
+                self.obs_stack = max(1, actor_dim // self.obs_frame_dim)
+            else:
+                self.critic_dim = 0
+                self.obs_stack = 1
+            self.obs_history: deque = deque(maxlen=self.obs_stack)
+
+            self.obs_rms = None
+            self.clip_obs = 10.0
+            self.epsilon = 1e-8
+            if norm_path.exists():
+                with norm_path.open("rb") as f:
+                    vn = pickle.load(f)
+                if hasattr(vn, "obs_rms") and vn.obs_rms is not None:
+                    self.obs_rms = vn.obs_rms
+                    self.clip_obs = float(getattr(vn, "clip_obs", 10.0))
+                    self.epsilon = float(getattr(vn, "epsilon", 1e-8))
 
         self.vision = FastPinholeVision(camera_settings())
         self.servos = DigitalServoBank330Hz(self.link_cfg)
@@ -126,6 +175,8 @@ class RlPolicyFlightLoop:
         self.last_g_body = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self.last_vis = dict(detected=0.0, dx=0.0, dy=0.0, vdx=0.0, vdy=0.0, r_norm=0.0, age_norm=1.0)
         self.obs_history.clear()
+        if getattr(self, "is_hierarchical", False):
+            self._inner_history.clear()
         self.frozen_on_impact = False
         self._next_ctrl_t = 0.0
         self._body_id = None
@@ -261,12 +312,52 @@ class RlPolicyFlightLoop:
         xmat = d.xmat[self._body_id].reshape(3, 3)
         self.last_vis = self.vision.step(t_cur, pos, xmat, self._green_world)
 
-        # 3. Run 50 Hz RL PPO policy inference
+        # 3. Run 50 Hz RL PPO policy inference (end-to-end SB3 or Stage 1+2 hierarchical)
         if t_cur + 1e-9 >= self._next_ctrl_t:
             self._next_ctrl_t += self.control_dt
-            obs_in = self._build_policy_input(t_cur, on_rail)
-            act, _ = self.model.predict(obs_in, deterministic=True)
-            act = np.clip(np.asarray(act, dtype=np.float64).reshape(4), -1.0, 1.0)
+            if self.is_hierarchical:
+                import torch
+                frame = self._build_obs(t_cur, on_rail)
+                if not self.obs_history:
+                    for _ in range(self.obs_stack):
+                        self.obs_history.append(frame.copy())
+                else:
+                    self.obs_history.append(frame.copy())
+                raw_outer = np.concatenate(list(self.obs_history), axis=0).astype(np.float64)
+                norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
+                with torch.no_grad():
+                    o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)
+                    outer_cmd = torch.clamp(self._outer_head(self._outer_net(o_t)), -1.0, 1.0).squeeze(0).numpy()
+                if on_rail:
+                    outer_cmd = np.zeros(2, dtype=np.float64)
+                in_frame = np.array([
+                    np.clip(self.last_gyro[0] / 5.0, -5.0, 5.0),
+                    np.clip(self.last_gyro[1] / 5.0, -5.0, 5.0),
+                    np.clip(self.last_gyro[2] / 5.0, -5.0, 5.0),
+                    np.clip(self.last_accel[0] / 10.0, -5.0, 5.0),
+                    np.clip(self.last_accel[1] / 10.0, -5.0, 5.0),
+                    np.clip(self.last_accel[2] / 10.0, -5.0, 5.0),
+                    self.last_g_body[0], self.last_g_body[1], self.last_g_body[2],
+                    self.prev_action[0], self.prev_action[1], self.prev_action[2], self.prev_action[3],
+                    np.clip(outer_cmd[0], -1.0, 1.0),
+                    np.clip(outer_cmd[1], -1.0, 1.0),
+                ], dtype=np.float64)
+                if not self._inner_history:
+                    for _ in range(self._inner_stack):
+                        self._inner_history.append(in_frame.copy())
+                else:
+                    self._inner_history.append(in_frame.copy())
+                raw_inner = np.concatenate(list(self._inner_history), axis=0).astype(np.float64)
+                norm_inner = np.clip((raw_inner - self._inner_mean) / self._inner_std, -10.0, 10.0)
+                with torch.no_grad():
+                    i_t = torch.from_numpy(norm_inner.astype(np.float32)).unsqueeze(0)
+                    act = torch.clamp(self._inner_head(self._inner_net(i_t)), -1.0, 1.0).squeeze(0).numpy().astype(np.float64)
+                if on_rail:
+                    act = np.zeros(4, dtype=np.float64)
+            else:
+                obs_in = self._build_policy_input(t_cur, on_rail)
+                act, _ = self.model.predict(obs_in, deterministic=True)
+                act = np.clip(np.asarray(act, dtype=np.float64).reshape(4), -1.0, 1.0)
             self.prev_action = act.copy()
             if self.cmd_drop_prob <= 0.0 or float(self._rng.random()) >= self.cmd_drop_prob:
                 jit = float(self._rng.uniform(-self.cmd_jitter_s, self.cmd_jitter_s)) if self.cmd_jitter_s > 0.0 else 0.0
