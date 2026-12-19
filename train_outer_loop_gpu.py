@@ -437,7 +437,7 @@ def main():
 
             N_total = T * B
             mb_size = min(int(args.batch_size), N_total)
-            prog = min(1.0, float(num_timesteps) / max(1.0, float(args.total_timesteps)))
+            prog = min(1.0, max(0.0, float(num_timesteps - step0) / max(1.0, float(int(args.total_timesteps) - step0))))
             cur_lr = args.lr_min + 0.5 * (args.lr - args.lr_min) * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
@@ -538,13 +538,15 @@ def main():
                 if use_curriculum and cur < 1.0:
                     if cur < 0.05:
                         gate = 90.0
-                    elif cur <= 0.31:
-                        gate = 80.0
-                    elif cur <= 0.51:
-                        gate = 65.0
+                    elif cur <= 0.20:
+                        gate = 45.0
+                    elif cur <= 0.35:
+                        gate = 40.0
+                    elif cur <= 0.55:
+                        gate = 35.0
                     else:
-                        gate = 50.0
-                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 95.0:
+                        gate = 30.0
+                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 92.0:
                         next_c = next((s for s in CURRICULUM_STAGES if s > cur + 1e-6), 1.0)
                         print(f"  [CURRICULUM UP] {cur:.2f} -> {next_c:.2f} (plate={ev['hit_rate_pct']:.1f}% >= {gate:.0f}%)", flush=True)
                         cur = next_c
