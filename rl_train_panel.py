@@ -34,6 +34,7 @@ STOP_FLAG_PATH = RUNS_ROOT / "rl_train_stop.flag"
 ENGINE_GPU = "GPU极速 (PyTorch CUDA)"
 ENGINE_CPU = "CPU原生 (MuJoCo)"
 ENGINE_WARP = "MuJoCo Warp (GPU)"
+ENGINE_WARP_HIER = "MuJoCo Warp 分层 (Stage 2 外环)"
 
 PRESETS_CPU = {
     "light": dict(label="轻量后台 (边用电脑边训)", n_envs=4, cpu_threads=2, batch_size=128, nice=10, device="cuda", save_freq=50_000, total_steps=3_000_000),
@@ -154,7 +155,11 @@ def scan_checkpoints() -> list[tuple[str, str]]:
         if not root.exists():
             continue
         for p in root.iterdir():
-            if p.is_dir() and (p / "latest_model.zip").exists():
+            if p.is_dir() and (
+                (p / "latest_model.zip").exists()
+                or (p / "latest_outer_loop.pt").exists()
+                or (p / "best_outer_loop.pt").exists()
+            ):
                 found[p.resolve()] = p
     dirs = sorted(found.values(), key=lambda p: p.stat().st_mtime, reverse=True)
     for d in dirs:
@@ -210,7 +215,7 @@ class RlTrainPanel:
         self._last_plot_t = 0.0
 
         # Variables (default to RTX 5060 GPU CUDA engine)
-        self.var_engine = tk.StringVar(value=ENGINE_WARP)
+        self.var_engine = tk.StringVar(value=ENGINE_WARP_HIER)
         self.var_n_envs = tk.IntVar(value=1024)
         self.var_cpu_threads = tk.IntVar(value=4)
         self.var_batch_size = tk.IntVar(value=2048)
@@ -256,7 +261,7 @@ class RlTrainPanel:
         preset_row = ttk.Frame(cfg_frame)
         preset_row.pack(fill="x", padx=8, pady=(6, 4))
         ttk.Label(preset_row, text="仿真引擎：").pack(side="left")
-        cb_eng = ttk.Combobox(preset_row, values=[ENGINE_WARP], textvariable=self.var_engine, width=23, state="readonly")
+        cb_eng = ttk.Combobox(preset_row, values=[ENGINE_WARP_HIER, ENGINE_WARP], textvariable=self.var_engine, width=28, state="readonly")
         cb_eng.pack(side="left", padx=(2, 10))
         cb_eng.bind("<<ComboboxSelected>>", lambda _e: self._on_engine_changed())
         ttk.Label(preset_row, text="一键资源档位：").pack(side="left")
@@ -376,8 +381,9 @@ class RlTrainPanel:
 
     def apply_preset(self, key: str):
         engine = self.var_engine.get()
-        is_gpu = engine in (ENGINE_GPU, ENGINE_WARP)
-        presets = PRESETS_WARP if engine == ENGINE_WARP else (PRESETS_GPU if is_gpu else PRESETS_CPU)
+        is_warp = engine in (ENGINE_WARP, ENGINE_WARP_HIER)
+        is_gpu = engine in (ENGINE_GPU, ENGINE_WARP, ENGINE_WARP_HIER)
+        presets = PRESETS_WARP if is_warp else (PRESETS_GPU if is_gpu else PRESETS_CPU)
         p = presets[key]
         ncpu = os.cpu_count() or 8
         self.var_n_envs.set(p["n_envs"] if is_gpu else min(p["n_envs"], max(1, ncpu)))
@@ -557,7 +563,7 @@ class RlTrainPanel:
             self.ax_hit.legend(fontsize=7, loc="upper left")
 
         # Preserve legacy CPU labels, but do not call closest-approach distance CEP in Warp runs.
-        distance_label = "Closest 3D" if self.var_engine.get() == ENGINE_WARP else "CEP"
+        distance_label = "Closest 3D" if self.var_engine.get() in (ENGINE_WARP, ENGINE_WARP_HIER) else "CEP"
         self.ax_cep.clear()
         if xe:
             self.ax_cep.plot(xe, he["cep"], color="#c62828", lw=1.8, marker="o", ms=3, label=f"Nose {distance_label} Median (m)")
@@ -657,8 +663,10 @@ class RlTrainPanel:
             messagebox.showerror("参数无效",str(exc));return
         resume_dir = self._ckpt_map.get(self.var_resume.get(), "")
         engine = self.var_engine.get()
-        is_gpu_engine = engine in (ENGINE_GPU, ENGINE_WARP)
-        if engine == ENGINE_WARP:
+        is_hier = (engine == ENGINE_WARP_HIER)
+        is_warp = engine in (ENGINE_WARP, ENGINE_WARP_HIER)
+        is_gpu_engine = engine in (ENGINE_GPU, ENGINE_WARP, ENGINE_WARP_HIER)
+        if is_warp:
             if not self.var_device.get().startswith("cuda"):
                 messagebox.showerror("Warp 需要 CUDA", "MuJoCo Warp (GPU) 需要 CUDA 设备，请将设备设为 cuda。")
                 return
@@ -666,7 +674,7 @@ class RlTrainPanel:
             if error:
                 messagebox.showerror("Warp 环境不可用", f"当前 Python：{sys.executable}\n{error}\n请使用已安装 Warp/CUDA 依赖的 Python 环境启动面板。")
                 return
-        trainer_script = "train_rl_gpu.py" if is_gpu_engine else "train_rl.py"
+        trainer_script = "train_outer_loop_gpu.py" if is_hier else ("train_rl_gpu.py" if is_gpu_engine else "train_rl.py")
         save_fq = int(self.var_save_freq.get())
         cmd = [
             sys.executable, "-B", "-u", str(PROJECT_ROOT / trainer_script),
@@ -684,12 +692,15 @@ class RlTrainPanel:
             "--reset-std", str(float(self.var_reset_std.get())),
             "--init-curriculum", str(float(self.var_init_cur.get())),
         ]
-        if engine == ENGINE_WARP:
+        if is_warp:
             if int(self.var_n_envs.get())*16 % int(self.var_batch_size.get()) != 0:
                 messagebox.showerror("参数无效", "Batch size须整除并行环境数×16的rollout大小。")
                 return
-            cmd += ["--backend", "warp"]
-            self._append_log("[Warp] 刚体/接触由 MuJoCo Warp 求解；气动、传感器和 PPO 仍为混合链路。周期评估使用同一 Warp 碰撞/rail/DR 环境；不运行旧 CPU 评估。\n")
+            if is_hier:
+                self._append_log("[Warp 分层] 冻结 Stage 1 过载内环 + 训练 2 维视觉外环，自动课程 0.0 -> 0.15 -> 0.30 -> 0.50 -> 0.75 -> 1.0。\n")
+            else:
+                cmd += ["--backend", "warp"]
+                self._append_log("[Warp] 刚体/接触由 MuJoCo Warp 求解；气动、传感器和 PPO 仍为混合链路。周期评估使用同一 Warp 碰撞/rail/DR 环境；不运行旧 CPU 评估。\n")
         from simulation_randomization import settings as environment_settings
         configured_seed=environment_settings().get("seed")
         cmd += ["--seed",str(configured_seed if configured_seed is not None else 42)]
@@ -697,7 +708,7 @@ class RlTrainPanel:
             cmd += ["--resume", resume_dir]
         if not self.var_curriculum.get():
             cmd.append("--no-curriculum")
-        if not self.var_use_rail.get():
+        if (not is_hier) and (not self.var_use_rail.get()):
             cmd.append("--no-rail")
 
         if STOP_FLAG_PATH.exists():
@@ -785,7 +796,7 @@ class RlTrainPanel:
             messagebox.showinfo("暂无模型", "runs/ 目录下还没有已保存的训练模型。")
             return
         run_path = Path(resume_dir)
-        tag = "best" if (run_path / "best_model.zip").exists() else "latest"
+        tag = "best" if ((run_path / "best_model.zip").exists() or (run_path / "best_outer_loop.pt").exists()) else "latest"
         # Use single OpenGL context (--no-front-preview) + 1 CPU thread to prevent WSLg D3D12
         # deadlocks and OpenMP thread contention while 12 training workers are active.
         cmd = [
