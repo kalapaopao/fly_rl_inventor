@@ -1206,7 +1206,7 @@ class GpuDartVecEnv:
         cur = self.curriculum_level if _cur_override is None else float(_cur_override)
         saved_cur = self.curriculum_level
         self.curriculum_level = cur
-        geom_scale = (0.5 + 0.5 * cur) if self.domain_randomization else 0.0
+        geom_scale = cur if self.domain_randomization else 0.0
         dr = self.domain_randomization
 
         # 1. Sample launch position & attitude matching DartGlideEnv.reset()

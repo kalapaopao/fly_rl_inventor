@@ -35,7 +35,7 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         scene_bundle: dict | None = None,
         obs_stack: int = 6,
         max_flight_s: float = 2.0,
-        cmd_accel_max_m_s2: float = 3.5,
+        cmd_accel_max_m_s2: float = 6.0,
     ):
         self._inner_obs_stack = max(1, int(obs_stack))
         self.cmd_accel_max = float(cmd_accel_max_m_s2)
@@ -214,20 +214,20 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         err_ay = (accel_mean[:, 1] - self.cmd_accel_xy[:, 1]).abs()
         err_r = self.omega_b[:, 2].abs()
 
-        # Symmetric, sharp overload tracking + ironclad zero-roll + wings-level
-        r_ax = 1.8 * torch.exp(-((err_ax / 0.80) ** 2)) - 0.12 * err_ax.clamp(max=10.0)
-        r_ay = 1.8 * torch.exp(-((err_ay / 0.80) ** 2)) - 0.12 * err_ay.clamp(max=10.0)
+        # Symmetric, sharp high-agility overload tracking + ironclad zero-roll + wings-level
+        r_ax = 2.0 * torch.exp(-((err_ax / 1.10) ** 2)) - 0.15 * err_ax.clamp(max=12.0)
+        r_ay = 2.0 * torch.exp(-((err_ay / 1.10) ** 2)) - 0.15 * err_ay.clamp(max=12.0)
         r_roll = 1.2 * torch.exp(-((err_r / 0.15) ** 2)) - 0.20 * err_r.clamp(max=4.0) - 0.25 * (self.last_g_body[:, 0] ** 2)
 
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
-        r_smooth = -0.04 * da2 - 0.015 * a2
+        r_smooth = -0.025 * da2 - 0.005 * a2
 
         R_end = _quat_to_mat_t(self.q_bw)
         wind_end = self._wind_at(self.sim_time)
         v_air_b = torch.bmm(R_end.transpose(1, 2), (self.v_com - wind_end).unsqueeze(-1)).squeeze(-1)
         aoa_deg = torch.atan2(-v_air_b[:, 1], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
-        r_stall = -0.08 * (aoa_deg - 16.0).clamp(min=0.0)
+        r_stall = -0.05 * (aoa_deg - 22.0).clamp(min=0.0)
 
         nonfinite = (
             (~torch.isfinite(self.x_com).all(dim=-1))

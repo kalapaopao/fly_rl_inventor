@@ -536,10 +536,17 @@ def main():
                     )
 
                 if use_curriculum and cur < 1.0:
-                    gate = 70.0 if cur < 0.05 else 30.0
-                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 90.0:
+                    if cur < 0.05:
+                        gate = 90.0
+                    elif cur <= 0.31:
+                        gate = 80.0
+                    elif cur <= 0.51:
+                        gate = 65.0
+                    else:
+                        gate = 50.0
+                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 95.0:
                         next_c = next((s for s in CURRICULUM_STAGES if s > cur + 1e-6), 1.0)
-                        print(f"  [CURRICULUM UP] {cur:.2f} -> {next_c:.2f} (plate={ev['hit_rate_pct']:.1f}%)", flush=True)
+                        print(f"  [CURRICULUM UP] {cur:.2f} -> {next_c:.2f} (plate={ev['hit_rate_pct']:.1f}% >= {gate:.0f}%)", flush=True)
                         cur = next_c
                         state["curriculum_level"] = round(cur, 3)
                         env.set_curriculum(cur)

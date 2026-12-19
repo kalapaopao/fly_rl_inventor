@@ -40,10 +40,10 @@ def evaluate_step_responses(net: GpuAsymmetricActorCritic, actor_rms: TorchRunni
     )
     cases = [
         ("Hold Ballistic (0, 0)", 0.0, 0.0),
-        ("Pull Lift  (0, +2.5)", 0.0, +2.5),
-        ("Push Down  (0, -2.5)", 0.0, -2.5),
-        ("Turn +X   (+2.5, 0)", +2.5, 0.0),
-        ("Turn -X   (-2.5, 0)", -2.5, 0.0),
+        ("Pull Lift  (0, +4.0)", 0.0, +4.0),
+        ("Push Down  (0, -4.0)", 0.0, -4.0),
+        ("Turn +X   (+4.0, 0)", +4.0, 0.0),
+        ("Turn -X   (-4.0, 0)", -4.0, 0.0),
     ]
     print("\n=== Stage 1 Overload Inner-Loop Step-Response Acceptance (B=64, Full DR=1.0, 1.0s) ===", flush=True)
     summary = {}
