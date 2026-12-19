@@ -384,10 +384,10 @@ class DartGlideEnv(gym.Env):
         # Spaces:
         #   - Action: 4-channel independent tail fin control [-1, 1]^4
         #   - Observation (Asymmetric Actor-Critic):
-        #     * "actor"  (66-dim): 3 stacked frames of 22-dim 100% Sim2Real onboard sensors
-        #     * "critic" (78-dim): actor (66-dim) + 12-dim privileged physics state (training ONLY)
+        #     * "actor"  (220-dim default): obs_stack (default 10 = 0.20s) frames of 22-dim Sim2Real sensors
+        #     * "critic" (232-dim default): actor + 12-dim privileged physics state (training ONLY)
         self.obs_frame_dim = 22
-        self.obs_stack = 3
+        self.obs_stack = max(1, int(getattr(self, "_obs_stack_override", 10)))
         self.actor_obs_dim = self.obs_frame_dim * self.obs_stack
         self.critic_priv_dim = 12
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)

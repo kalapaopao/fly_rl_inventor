@@ -24,7 +24,7 @@ def _normalization_digest(normalizer):
 
 def evaluate_policy_warp(model, train_vec_env, n_episodes, seed, curriculum_level,
                          use_rail, scene_bundle=None, *, device='cuda',
-                         warp_nconmax=32, warp_njmax=64):
+                         warp_nconmax=32, warp_njmax=64, obs_stack=None):
     """Deterministic first episode per world, fixed normalization, no gradient updates.
 
     Legacy median_min_dist_m means median 3-D closest nose distance, NOT an
@@ -33,13 +33,19 @@ def evaluate_policy_warp(model, train_vec_env, n_episodes, seed, curriculum_leve
     """
     if int(n_episodes) != n_episodes or not 1 <= int(n_episodes) <= 4096:
         raise ValueError('n_episodes must be an integer in [1, 4096]')
+    if obs_stack is None:
+        if model is not None and hasattr(model, 'observation_space') and hasattr(model.observation_space, 'spaces') and 'actor' in model.observation_space.spaces:
+            obs_stack = max(1, int(model.observation_space['actor'].shape[0]) // 22)
+        else:
+            obs_stack = 10
     n = int(n_episodes)
     norm_before = _normalization_digest(train_vec_env)
     env = GpuDartVecEnv(num_envs=n, device=device, control_hz=50., physics_dt=.001,
                         max_flight_s=3.5, curriculum_level=curriculum_level,
                         use_rail=use_rail, domain_randomization=True, seed=int(seed)+99999,
                         scene_bundle=scene_bundle, backend='warp',
-                        warp_nconmax=warp_nconmax, warp_njmax=warp_njmax)
+                        warp_nconmax=warp_nconmax, warp_njmax=warp_njmax,
+                        obs_stack=int(obs_stack))
     # Evaluate exactly one episode per world; auto-reset episodes are excluded.
     obs = env._build_obs()
     seen = np.zeros(n, dtype=bool)

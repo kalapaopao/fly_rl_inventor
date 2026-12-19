@@ -418,6 +418,7 @@ class GpuDartVecEnv:
         backend: str = "torch",
         warp_nconmax: int = 32,
         warp_njmax: int = 64,
+        obs_stack: int = 10,
     ):
         self.num_envs = int(num_envs)
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -440,9 +441,9 @@ class GpuDartVecEnv:
             if self.device.type != "cuda":
                 raise ValueError("The Warp backend requires CUDA")
         self.obs_frame_dim = 22
-        self.obs_stack = 3
-        self.actor_dim = self.obs_frame_dim * self.obs_stack  # 66
-        self.critic_dim = self.actor_dim + 12                 # 78
+        self.obs_stack = max(1, int(obs_stack))
+        self.actor_dim = self.obs_frame_dim * self.obs_stack  # 220 when obs_stack=10
+        self.critic_dim = self.actor_dim + 12                 # 232 when obs_stack=10
 
         self.gen = torch.Generator(device=self.device)
         self.gen.manual_seed(int(seed))

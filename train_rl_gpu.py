@@ -301,7 +301,9 @@ def main():
                         help="Rigid-body backend: warp (standard/default); torch is a legacy diagnostic backend")
     parser.add_argument("--warp-nconmax", type=int, default=32, help="Warp max contacts per world")
     parser.add_argument("--warp-njmax", type=int, default=64, help="Warp max constraints per world")
-    parser.add_argument("--lr", type=float, default=3e-4, help="PPO learning rate (default: 3e-4)")
+    parser.add_argument("--lr", type=float, default=3e-4, help="PPO initial learning rate (default: 3e-4)")
+    parser.add_argument("--lr-min", type=float, default=5e-5, help="PPO cosine decay minimum learning rate (default: 5e-5)")
+    parser.add_argument("--obs-stack", type=int, default=10, help="Actor history frame stack (default: 10 = 0.20s @ 50Hz)")
     parser.add_argument("--ent-coef", type=float, default=0.0015, help="PPO entropy coefficient (default: 0.0015; min_std=0.18 floor active)")
     parser.add_argument("--reset-std", type=float, default=0.0, help="If >0, force-reset policy Action Std on start/resume")
     parser.add_argument("--init-curriculum", type=float, default=-1.0, help="If >=0, override initial/resumed curriculum [0..1]")
@@ -334,6 +336,7 @@ def main():
     use_rail = not args.no_rail
     use_curriculum = not args.no_curriculum
 
+    obs_stack = max(1, int(args.obs_stack))
     if args.resume:
         run_dir = Path(args.resume).resolve()
         model_zip = run_dir / "latest_model.zip"
@@ -348,7 +351,13 @@ def main():
             state["curriculum_level"] = round(init_cur, 3)
         num_timesteps = int(state.get("num_timesteps", 0))
         state["sim_engine"] = "gpu_cuda"
-        print(f"Resuming run from {run_dir} (previous steps={num_timesteps:,}, curriculum={init_cur:.2f})", flush=True)
+        # Auto-detect obs_stack from checkpoint so old 3-frame models resume cleanly
+        _tmp_ppo = PPO.load(str(model_zip), device="cpu")
+        if hasattr(_tmp_ppo.observation_space, "spaces") and "actor" in _tmp_ppo.observation_space.spaces:
+            obs_stack = max(1, int(_tmp_ppo.observation_space["actor"].shape[0]) // 22)
+        del _tmp_ppo
+        state["obs_stack"] = int(obs_stack)
+        print(f"Resuming run from {run_dir} (previous steps={num_timesteps:,}, curriculum={init_cur:.2f}, obs_stack={obs_stack})", flush=True)
     else:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         name = args.run_name or f"rl_ppo_gpu_{stamp}"
@@ -365,13 +374,14 @@ def main():
             use_curriculum=use_curriculum,
             curriculum_level=init_cur,
             action_space="x_decoupled_4dof",
+            obs_stack=int(obs_stack),
             num_timesteps=0,
             best_eval_reward=-1e9,
             best_eval_step=-1,
             best_eval_curriculum=-1.0,
             cur_pass_streak=0,
         )
-        print(f"Starting new PPO run in {run_dir} (GPU n_envs={args.n_envs}, curriculum={init_cur:.2f})", flush=True)
+        print(f"Starting new PPO run in {run_dir} (GPU n_envs={args.n_envs}, curriculum={init_cur:.2f}, obs_stack={obs_stack})", flush=True)
 
     eval_backend = "warp" if args.backend == "warp" else "cpu_mujoco_full"
     previous_eval_backend = state.get("eval_backend", "cpu_mujoco_full")
@@ -405,6 +415,7 @@ def main():
         backend=args.backend,
         warp_nconmax=args.warp_nconmax,
         warp_njmax=args.warp_njmax,
+        obs_stack=obs_stack,
     )
     if device.type == "cuda" and (not args.no_compile) and args.n_envs >= 1024:
         try:
@@ -576,6 +587,14 @@ def main():
             mb_size = min(int(args.batch_size), N_total)
             pg_losses, vf_losses, ent_losses, approx_kls, clip_fracs = [], [], [], [], []
             target_kl = 0.015
+
+            # Cosine learning-rate decay: lr_start -> lr_min across total_timesteps
+            lr_start = float(args.lr)
+            lr_end = min(lr_start, float(args.lr_min))
+            prog = min(1.0, max(0.0, float(num_timesteps) / max(1.0, float(args.total_timesteps))))
+            cur_lr = lr_end + 0.5 * (lr_start - lr_end) * (1.0 + math.cos(math.pi * prog))
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
 
             for _ in range(int(args.n_epochs)):
                 perm = torch.randperm(N_total, device=device)
