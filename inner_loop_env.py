@@ -1,15 +1,16 @@
-"""Stage 1 Inner-Loop Attitude-Rate Tracking Environment on MuJoCo Warp GPU.
+"""Stage 1 Inner-Loop Aerodynamic Overload (Specific Force) Tracking Env on MuJoCo Warp GPU.
 
 Reuses 100% of GpuDartVecEnv's exact 1000 Hz MuJoCo Warp rigid-body physics,
 32-panel nonlinear Warp aerodynamics, 330 Hz servo lag/slew/deadband, 200 Hz IMU
 (noise/bias/16-bit/50Hz DLPF/delay), and full physical Domain Randomization.
 
 Task:
-  Track arbitrary commanded body-frame angular rates
-    cmd = [omega_pitch_cmd, omega_yaw_cmd, omega_roll_cmd=0]  (rad/s)
-  while keeping roll rate near 0 and wings level, using ONLY onboard IMU + prev_action.
-  Once trained (~3-5 min @ 40k+ FPS), this frozen inner loop acts as a rock-solid
-  "point-and-turn" flight controller for Stage 2 (visual outer-loop guidance).
+  Track symmetric body-frame aerodynamic overload (specific force = F_aero / m) commands:
+    cmd = [a_x_cmd (lateral), a_y_cmd (normal/lift)] in [-3.5, +3.5] m/s^2  (+-0.35g)
+  while holding roll rate = 0 and wings upright, using ONLY onboard IMU + prev_action.
+  Because the IMU accelerometer directly measures specific force (gravity excluded),
+  this command space is 100% symmetric around 0, physically achievable across the entire
+  10.5~19 m/s glide envelope, and directly matches Proportional Navigation / Stage 2 output.
 """
 from __future__ import annotations
 
@@ -21,8 +22,8 @@ import torch
 from gpu_dart_env import GpuDartVecEnv, _quat_to_mat_t, _ship_quat_batch_t
 
 
-class InnerLoopRateEnv(GpuDartVecEnv):
-    """Vectorized MuJoCo Warp GPU environment for Stage 1 inner-loop rate control."""
+class InnerLoopOverloadEnv(GpuDartVecEnv):
+    """Vectorized MuJoCo Warp GPU environment for Stage 1 inner-loop overload control."""
 
     def __init__(
         self,
@@ -34,10 +35,10 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         scene_bundle: dict | None = None,
         obs_stack: int = 6,
         max_flight_s: float = 2.0,
-        cmd_rate_max_rad_s: float = 1.0,
+        cmd_accel_max_m_s2: float = 3.5,
     ):
         self._inner_obs_stack = max(1, int(obs_stack))
-        self.cmd_rate_max = float(cmd_rate_max_rad_s)
+        self.cmd_accel_max = float(cmd_accel_max_m_s2)
         super().__init__(
             num_envs=num_envs,
             device=device,
@@ -59,19 +60,21 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         super()._alloc_buffers()
         B = self.num_envs
         dev, dt = self.device, self.dtype
-        # Override obs dims for Stage 1 inner loop (16-dim onboard frame, 12-dim privileged critic)
-        self.obs_frame_dim = 16
+        # 15-dim onboard frame: gyro(3) + accel(3) + g_body(3) + prev_action(4) + cmd_accel_xy(2)
+        self.obs_frame_dim = 15
         self.obs_stack = self._inner_obs_stack
-        self.actor_dim = self.obs_frame_dim * self.obs_stack  # 96 when obs_stack=6
-        self.critic_dim = self.actor_dim + 12                 # 108 when obs_stack=6
+        self.actor_dim = self.obs_frame_dim * self.obs_stack  # 90 when obs_stack=6
+        self.critic_dim = self.actor_dim + 14                 # 104 when obs_stack=6
         self.obs_history = torch.zeros((B, self.obs_stack, self.obs_frame_dim), device=dev, dtype=dt)
 
-        # Commanded body angular velocity [omega_pitch, omega_yaw, omega_roll=0] (rad/s)
-        self.cmd_omega_b = torch.zeros((B, 3), device=dev, dtype=dt)
+        # Commanded body-frame specific force [a_x_cmd (lateral), a_y_cmd (normal/lift)] (m/s^2)
+        self.cmd_accel_xy = torch.zeros((B, 2), device=dev, dtype=dt)
         self.cmd_timer_steps = torch.zeros(B, device=dev, dtype=torch.long)
+        self.last_true_accel_b = torch.zeros((B, 3), device=dev, dtype=dt)
+
         # Per-episode tracking metrics
-        self.ep_pitch_err_acc = torch.zeros(B, device=dev, dtype=dt)
-        self.ep_yaw_err_acc = torch.zeros(B, device=dev, dtype=dt)
+        self.ep_ax_err_acc = torch.zeros(B, device=dev, dtype=dt)
+        self.ep_ay_err_acc = torch.zeros(B, device=dev, dtype=dt)
         self.ep_roll_acc = torch.zeros(B, device=dev, dtype=dt)
 
     def _sample_commands(self, env_ids: torch.Tensor):
@@ -79,15 +82,14 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         if n == 0:
             return
         dev, dt = self.device, self.dtype
-        rmax = self.cmd_rate_max
-        p_cmd = self._u(n, -rmax, rmax)
-        y_cmd = self._u(n, -rmax, rmax)
-        # 20% pure zero-rate hold so straight-line stability is rock solid
+        amax = self.cmd_accel_max
+        ax_cmd = self._u(n, -amax, amax)
+        ay_cmd = self._u(n, -amax, amax)
+        # 20% pure zero-overload hold (0, 0) for rock-solid ballistic straight glide
         hold = torch.rand(n, device=dev, dtype=dt, generator=self.gen) < 0.20
-        p_cmd = torch.where(hold, torch.zeros_like(p_cmd), p_cmd)
-        y_cmd = torch.where(hold, torch.zeros_like(y_cmd), y_cmd)
-        r_cmd = torch.zeros(n, device=dev, dtype=dt)
-        self.cmd_omega_b[env_ids] = torch.stack((p_cmd, y_cmd, r_cmd), dim=-1)
+        ax_cmd = torch.where(hold, torch.zeros_like(ax_cmd), ax_cmd)
+        ay_cmd = torch.where(hold, torch.zeros_like(ay_cmd), ay_cmd)
+        self.cmd_accel_xy[env_ids] = torch.stack((ax_cmd, ay_cmd), dim=-1)
         # Switch command every 0.30s ~ 0.50s (15 ~ 25 control steps)
         self.cmd_timer_steps[env_ids] = torch.randint(15, 26, (n,), device=dev, generator=self.gen)
 
@@ -95,14 +97,13 @@ class InnerLoopRateEnv(GpuDartVecEnv):
     def reset_idx(self, env_ids: torch.Tensor):
         if env_ids.numel() == 0:
             return
-        # Run parent reset to sample ALL real physical DR (mass, inertia, CoM, wind, aero, twist, trim, servo, IMU)
         super().reset_idx(env_ids)
 
         n = int(env_ids.numel())
         dev, dt = self.device, self.dtype
         cur = self.curriculum_level if self.domain_randomization else 0.0
 
-        # Place in high-altitude free flight across the full real airspeed & attitude envelope
+        # High-altitude free flight covering the entire real airspeed & attitude envelope
         z0 = self._u(n, 12.0, 18.0)
         x0 = torch.zeros(n, device=dev, dtype=dt)
         y0 = torch.zeros(n, device=dev, dtype=dt)
@@ -120,15 +121,14 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         self.v_com[env_ids] = nose_dir * spd0.unsqueeze(-1)
         self.omega_b[env_ids] = self.tip_off_rad_s[env_ids]
         self.rail_on[env_ids] = False
+        self.last_true_accel_b[env_ids] = 0.0
 
-        # Sync updated free-flight state into Warp
         self._warp_reset_ids(env_ids)
         self._mjw.forward(self._warp_model, self._warp_data)
 
-        # Sample initial rate commands & rebuild clean inner-loop history
         self._sample_commands(env_ids)
-        self.ep_pitch_err_acc[env_ids] = 0.0
-        self.ep_yaw_err_acc[env_ids] = 0.0
+        self.ep_ax_err_acc[env_ids] = 0.0
+        self.ep_ay_err_acc[env_ids] = 0.0
         self.ep_roll_acc[env_ids] = 0.0
         f0 = self._build_actor_frame_subset(env_ids)
         self.obs_history[env_ids] = f0.unsqueeze(1).expand(n, self.obs_stack, self.obs_frame_dim)
@@ -138,9 +138,9 @@ class InnerLoopRateEnv(GpuDartVecEnv):
             (self.last_gyro[ids, 0] / 5.0).clamp(-5.0, 5.0),
             (self.last_gyro[ids, 1] / 5.0).clamp(-5.0, 5.0),
             (self.last_gyro[ids, 2] / 5.0).clamp(-5.0, 5.0),
-            (self.last_accel[ids, 0] / 30.0).clamp(-5.0, 5.0),
-            (self.last_accel[ids, 1] / 30.0).clamp(-5.0, 5.0),
-            (self.last_accel[ids, 2] / 30.0).clamp(-5.0, 5.0),
+            (self.last_accel[ids, 0] / 10.0).clamp(-5.0, 5.0),
+            (self.last_accel[ids, 1] / 10.0).clamp(-5.0, 5.0),
+            (self.last_accel[ids, 2] / 10.0).clamp(-5.0, 5.0),
             self.last_g_body[ids, 0],
             self.last_g_body[ids, 1],
             self.last_g_body[ids, 2],
@@ -148,9 +148,8 @@ class InnerLoopRateEnv(GpuDartVecEnv):
             self.prev_action[ids, 1],
             self.prev_action[ids, 2],
             self.prev_action[ids, 3],
-            (self.cmd_omega_b[ids, 0] / 2.0).clamp(-2.0, 2.0),
-            (self.cmd_omega_b[ids, 1] / 2.0).clamp(-2.0, 2.0),
-            (self.cmd_omega_b[ids, 2] / 2.0).clamp(-2.0, 2.0),
+            (self.cmd_accel_xy[ids, 0] / self.cmd_accel_max).clamp(-1.5, 1.5),
+            (self.cmd_accel_xy[ids, 1] / self.cmd_accel_max).clamp(-1.5, 1.5),
         ), dim=-1)
 
     def _build_obs(self) -> dict[str, torch.Tensor]:
@@ -162,11 +161,12 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         aoa_deg = torch.atan2(-v_air_b[:, 1], (-v_air_b[:, 2]).clamp(min=1.0)) * (180.0 / math.pi)
         beta_deg = torch.atan2(v_air_b[:, 0], (-v_air_b[:, 2]).clamp(min=1.0)) * (180.0 / math.pi)
         priv = torch.cat((
-            (self.omega_b / 5.0).clamp(-5.0, 5.0),           # 3
-            (v_air_b / 20.0).clamp(-3.0, 3.0),               # 3
-            (self.servo_actual_deg / 60.0).clamp(-1.5, 1.5), # 4
-            (aoa_deg / 20.0).clamp(-3.0, 3.0).unsqueeze(-1), # 1
-            (beta_deg / 20.0).clamp(-3.0, 3.0).unsqueeze(-1),# 1
+            (self.omega_b / 5.0).clamp(-5.0, 5.0),                 # 3
+            (self.last_true_accel_b[:, :2] / 10.0).clamp(-5.0, 5.0),  # 2
+            (v_air_b / 20.0).clamp(-3.0, 3.0),                     # 3
+            (self.servo_actual_deg / 60.0).clamp(-1.5, 1.5),       # 4
+            (aoa_deg / 20.0).clamp(-3.0, 3.0).unsqueeze(-1),       # 1
+            (beta_deg / 20.0).clamp(-3.0, 3.0).unsqueeze(-1),      # 1
         ), dim=-1)
         critic_obs = torch.cat((actor_obs, priv), dim=-1)
         return {"actor": actor_obs, "critic": critic_obs}
@@ -191,12 +191,14 @@ class InnerLoopRateEnv(GpuDartVecEnv):
 
         alive = torch.ones(B, device=dev, dtype=torch.bool)
         use_wp_sub = self._warp_substep_kernels is not None
+        accel_acc = torch.zeros((B, 3), device=dev, dtype=dt_t)
         for _ in range(self.n_substeps):
             if use_wp_sub:
                 fin_ctrl_rad = self._warp_substep_kernels.step_servo(alive)
             else:
                 fin_ctrl_rad = self._substep_servo_1ms(alive)
             accel_b_true = self._warp_physics_substep(fin_ctrl_rad, alive)
+            accel_acc = accel_acc + accel_b_true
             self.sim_time = self.sim_time + self.dt
             self.step_ms = self.step_ms + 1
             if use_wp_sub:
@@ -204,14 +206,18 @@ class InnerLoopRateEnv(GpuDartVecEnv):
             else:
                 self._substep_sensors_1ms(alive, accel_b_true)
 
-        # Compute attitude-rate tracking reward
-        err_p = (self.omega_b[:, 0] - self.cmd_omega_b[:, 0]).abs()
-        err_y = (self.omega_b[:, 1] - self.cmd_omega_b[:, 1]).abs()
+        # Average true body-frame aerodynamic specific force over the 20ms control step
+        accel_mean = accel_acc / float(self.n_substeps)
+        self.last_true_accel_b = accel_mean
+
+        err_ax = (accel_mean[:, 0] - self.cmd_accel_xy[:, 0]).abs()
+        err_ay = (accel_mean[:, 1] - self.cmd_accel_xy[:, 1]).abs()
         err_r = self.omega_b[:, 2].abs()
 
-        r_pitch = 1.5 * torch.exp(-((err_p / 0.25) ** 2)) - 0.15 * err_p.clamp(max=4.0)
-        r_yaw = 1.5 * torch.exp(-((err_y / 0.25) ** 2)) - 0.15 * err_y.clamp(max=4.0)
-        r_roll = 1.0 * torch.exp(-((err_r / 0.15) ** 2)) - 0.20 * err_r.clamp(max=4.0) - 0.20 * (self.last_g_body[:, 0] ** 2)
+        # Symmetric, sharp overload tracking + ironclad zero-roll + wings-level
+        r_ax = 1.8 * torch.exp(-((err_ax / 0.80) ** 2)) - 0.12 * err_ax.clamp(max=10.0)
+        r_ay = 1.8 * torch.exp(-((err_ay / 0.80) ** 2)) - 0.12 * err_ay.clamp(max=10.0)
+        r_roll = 1.2 * torch.exp(-((err_r / 0.15) ** 2)) - 0.20 * err_r.clamp(max=4.0) - 0.25 * (self.last_g_body[:, 0] ** 2)
 
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
@@ -228,6 +234,7 @@ class InnerLoopRateEnv(GpuDartVecEnv):
             | (~torch.isfinite(self.v_com).all(dim=-1))
             | (~torch.isfinite(self.omega_b).all(dim=-1))
             | (~torch.isfinite(self.q_bw).all(dim=-1))
+            | (~torch.isfinite(accel_mean).all(dim=-1))
         )
         tumbled = nonfinite | (self.omega_b.norm(dim=-1) > 12.0) | (self.v_com.norm(dim=-1) < 3.0)
         hit_low = self.x_com[:, 2] < 1.5
@@ -235,7 +242,7 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         truncated = (~terminated) & (self.sim_time >= self.max_flight_s)
         dones = terminated | truncated
 
-        rewards = r_pitch + r_yaw + r_roll + r_smooth + r_stall
+        rewards = r_ax + r_ay + r_roll + r_smooth + r_stall
         rewards = torch.where(tumbled, rewards - 5.0, rewards)
         rewards = torch.where(nonfinite, torch.full_like(rewards, -5.0), rewards)
         rewards = torch.nan_to_num(rewards, nan=-5.0, posinf=0.0, neginf=-5.0)
@@ -243,17 +250,15 @@ class InnerLoopRateEnv(GpuDartVecEnv):
         self.prev_action = act
         self.ep_rew_acc = self.ep_rew_acc + rewards
         self.ep_len_acc = self.ep_len_acc + 1
-        self.ep_pitch_err_acc = self.ep_pitch_err_acc + err_p
-        self.ep_yaw_err_acc = self.ep_yaw_err_acc + err_y
+        self.ep_ax_err_acc = self.ep_ax_err_acc + err_ax
+        self.ep_ay_err_acc = self.ep_ay_err_acc + err_ay
         self.ep_roll_acc = self.ep_roll_acc + err_r
 
-        # Periodically switch rate commands mid-flight
         self.cmd_timer_steps = self.cmd_timer_steps - 1
         switch_mask = (self.cmd_timer_steps <= 0) & (~dones)
         if switch_mask.any():
             self._sample_commands(torch.nonzero(switch_mask, as_tuple=False).squeeze(-1))
 
-        # Push new actor frame
         new_frame = self._build_actor_frame_subset(b_idx)
         self.obs_history = torch.cat((self.obs_history[:, 1:, :], new_frame.unsqueeze(1)), dim=1)
 
@@ -264,8 +269,8 @@ class InnerLoopRateEnv(GpuDartVecEnv):
             info["finished_count"] = int(d_ids.numel())
             info["ep_rewards"] = self.ep_rew_acc[d_ids].detach().cpu().numpy()
             info["ep_lengths"] = self.ep_len_acc[d_ids].detach().cpu().numpy()
-            info["ep_pitch_err_dps"] = (self.ep_pitch_err_acc[d_ids] / lens * (180.0 / math.pi)).detach().cpu().numpy()
-            info["ep_yaw_err_dps"] = (self.ep_yaw_err_acc[d_ids] / lens * (180.0 / math.pi)).detach().cpu().numpy()
+            info["ep_ax_err_ms2"] = (self.ep_ax_err_acc[d_ids] / lens).detach().cpu().numpy()
+            info["ep_ay_err_ms2"] = (self.ep_ay_err_acc[d_ids] / lens).detach().cpu().numpy()
             info["ep_roll_dps"] = (self.ep_roll_acc[d_ids] / lens * (180.0 / math.pi)).detach().cpu().numpy()
             if truncated.any():
                 obs_after = self._build_obs()

@@ -1,8 +1,7 @@
-"""Stage 1 Inner-Loop Attitude-Rate Tracking GPU Trainer (MuJoCo Warp).
+"""Stage 1 Inner-Loop Aerodynamic Overload (Specific Force) GPU Trainer (MuJoCo Warp).
 
-Trains a 100% Sim2Real onboard IMU-only inner-loop controller that maps:
-  [6-frame IMU + prev_action + commanded (omega_pitch, omega_yaw, 0)] -> 4 tail fins
-Runs at 30,000~48,000 FPS on RTX 5060 (~4-5 min for 15M steps).
+Trains a 100% Sim2Real onboard IMU-only inner-loop flight controller:
+  [6-frame IMU + prev_action + commanded (a_x_cmd, a_y_cmd) in +-3.5 m/s^2] -> 4 tail fins
 """
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ import numpy as np
 import torch
 
 from dart_rl_env import build_fast_scene_bundle
-from inner_loop_env import InnerLoopRateEnv
+from inner_loop_env import InnerLoopOverloadEnv
 from train_rl_gpu import GpuAsymmetricActorCritic, TorchRunningMeanStd
 
 ROOT = Path(__file__).resolve().parent
@@ -27,9 +26,9 @@ INNER_MODELS_ROOT = ROOT / "runs" / "rl_models"
 
 @torch.no_grad()
 def evaluate_step_responses(net: GpuAsymmetricActorCritic, actor_rms: TorchRunningMeanStd, scene_bundle: dict, obs_stack: int = 6):
-    """Run deterministic step-response tests across 5 canonical maneuvers (B=64 full DR)."""
+    """Run deterministic step-response tests across 5 canonical overload maneuvers (B=64 full DR)."""
     B = 64
-    env = InnerLoopRateEnv(
+    env = InnerLoopOverloadEnv(
         num_envs=B,
         device="cuda",
         curriculum_level=1.0,
@@ -40,56 +39,54 @@ def evaluate_step_responses(net: GpuAsymmetricActorCritic, actor_rms: TorchRunni
         max_flight_s=1.5,
     )
     cases = [
-        ("Hold Straight (0, 0)", 0.0, 0.0),
-        ("Pitch Up    (+40 deg/s)", math.radians(40.0), 0.0),
-        ("Pitch Down  (-40 deg/s)", math.radians(-40.0), 0.0),
-        ("Yaw Left    (+40 deg/s)", 0.0, math.radians(40.0)),
-        ("Yaw Right   (-40 deg/s)", 0.0, math.radians(-40.0)),
+        ("Hold Ballistic (0, 0)", 0.0, 0.0),
+        ("Pull Lift  (0, +2.5)", 0.0, +2.5),
+        ("Push Down  (0, -2.5)", 0.0, -2.5),
+        ("Turn +X   (+2.5, 0)", +2.5, 0.0),
+        ("Turn -X   (-2.5, 0)", -2.5, 0.0),
     ]
-    print("\n=== Stage 1 Inner-Loop Step-Response Acceptance (B=64, Full DR=1.0, 1.0s) ===", flush=True)
+    print("\n=== Stage 1 Overload Inner-Loop Step-Response Acceptance (B=64, Full DR=1.0, 1.0s) ===", flush=True)
     summary = {}
-    for label, p_cmd, y_cmd in cases:
+    for label, ax_cmd, ay_cmd in cases:
         torch.manual_seed(2026)
         env.gen.manual_seed(2026)
-        obs = env.reset_all()
-        # Hold constant command for 50 steps (1.0s)
-        env.cmd_omega_b[:, 0] = p_cmd
-        env.cmd_omega_b[:, 1] = y_cmd
-        env.cmd_omega_b[:, 2] = 0.0
+        env.reset_all()
+        env.cmd_accel_xy[:, 0] = ax_cmd
+        env.cmd_accel_xy[:, 1] = ay_cmd
         env.cmd_timer_steps[:] = 999
         f0 = env._build_actor_frame_subset(env.b_idx)
         env.obs_history[:] = f0.unsqueeze(1).expand(B, env.obs_stack, env.obs_frame_dim)
         obs = env._build_obs()
 
-        p_errs, y_errs, r_errs, p_vals, y_vals = [], [], [], [], []
+        ax_vals, ay_vals, ax_errs, ay_errs, r_errs = [], [], [], [], []
         for s in range(50):
             oa = actor_rms.normalize(obs["actor"])
             act = torch.clamp(net.action_net(net.policy_net(oa)), -1.0, 1.0)
             obs, _, _, _ = env.step(act)
-            # Measure steady-state tracking after 0.16s (8 steps) transient
-            if s >= 8:
+            if s >= 8:  # steady-state after 0.16s transient
+                a = env.last_true_accel_b
                 om = env.omega_b * (180.0 / math.pi)
-                p_vals.append(float(om[:, 0].mean().item()))
-                y_vals.append(float(om[:, 1].mean().item()))
-                p_errs.append(float((om[:, 0] - math.degrees(p_cmd)).abs().mean().item()))
-                y_errs.append(float((om[:, 1] - math.degrees(y_cmd)).abs().mean().item()))
+                ax_vals.append(float(a[:, 0].mean().item()))
+                ay_vals.append(float(a[:, 1].mean().item()))
+                ax_errs.append(float((a[:, 0] - ax_cmd).abs().mean().item()))
+                ay_errs.append(float((a[:, 1] - ay_cmd).abs().mean().item()))
                 r_errs.append(float(om[:, 2].abs().mean().item()))
-        pm, ym = float(np.mean(p_vals)), float(np.mean(y_vals))
-        pe, ye, re = float(np.mean(p_errs)), float(np.mean(y_errs)), float(np.mean(r_errs))
+        axm, aym = float(np.mean(ax_vals)), float(np.mean(ay_vals))
+        axe, aye, re = float(np.mean(ax_errs)), float(np.mean(ay_errs)), float(np.mean(r_errs))
         print(
-            f"  [{label:24s}] actual=({pm:+5.1f}, {ym:+5.1f}) deg/s | "
-            f"MAE pitch={pe:4.1f} yaw={ye:4.1f} roll={re:4.1f} deg/s",
+            f"  [{label:22s}] actual=({axm:+5.2f}, {aym:+5.2f}) m/s^2 | "
+            f"MAE ax={axe:4.2f} ay={aye:4.2f} m/s^2 | roll={re:4.1f} deg/s",
             flush=True,
         )
-        summary[label] = dict(pitch_mean_dps=pm, yaw_mean_dps=ym, pitch_mae_dps=pe, yaw_mae_dps=ye, roll_mae_dps=re)
+        summary[label] = dict(ax_mean=axm, ay_mean=aym, ax_mae=axe, ay_mae=aye, roll_mae_dps=re)
     del env
     torch.cuda.empty_cache()
     return summary
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Stage 1 Inner-Loop Rate Tracking GPU PPO Trainer")
-    parser.add_argument("--total-timesteps", type=int, default=15_000_000)
+    parser = argparse.ArgumentParser(description="Stage 1 Inner-Loop Overload Tracking GPU PPO Trainer")
+    parser.add_argument("--total-timesteps", type=int, default=12_000_000)
     parser.add_argument("--n-envs", type=int, default=4096)
     parser.add_argument("--n-steps", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=4096)
@@ -108,12 +105,12 @@ def main():
     np.random.seed(args.seed)
 
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = (INNER_MODELS_ROOT / (args.run_name or f"inner_loop_{stamp}")).resolve()
+    run_dir = (INNER_MODELS_ROOT / (args.run_name or f"inner_overload_{stamp}")).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[Stage 1 Inner-Loop] Saving to {run_dir} (B={args.n_envs}, total={args.total_timesteps:,})", flush=True)
+    print(f"[Stage 1 Overload Inner-Loop] Saving to {run_dir} (B={args.n_envs}, total={args.total_timesteps:,})", flush=True)
 
     scene_bundle = build_fast_scene_bundle(use_rail=False)
-    env = InnerLoopRateEnv(
+    env = InnerLoopOverloadEnv(
         num_envs=args.n_envs,
         device="cuda",
         curriculum_level=1.0,
@@ -151,8 +148,8 @@ def main():
     obs_critic = critic_rms.normalize(obs_raw["critic"])
 
     ep_rew_buf: deque[float] = deque(maxlen=2048)
-    ep_p_buf: deque[float] = deque(maxlen=2048)
-    ep_y_buf: deque[float] = deque(maxlen=2048)
+    ep_ax_buf: deque[float] = deque(maxlen=2048)
+    ep_ay_buf: deque[float] = deque(maxlen=2048)
     ep_r_buf: deque[float] = deque(maxlen=2048)
 
     num_timesteps = 0
@@ -192,8 +189,8 @@ def main():
 
             if info.get("finished_count", 0) > 0:
                 ep_rew_buf.extend(info["ep_rewards"].tolist())
-                ep_p_buf.extend(info["ep_pitch_err_dps"].tolist())
-                ep_y_buf.extend(info["ep_yaw_err_dps"].tolist())
+                ep_ax_buf.extend(info["ep_ax_err_ms2"].tolist())
+                ep_ay_buf.extend(info["ep_ay_err_ms2"].tolist())
                 ep_r_buf.extend(info["ep_roll_dps"].tolist())
 
             actor_rms.update(obs_raw["actor"])
@@ -257,18 +254,19 @@ def main():
             elapsed = max(1e-3, time.perf_counter() - t0)
             fps = num_timesteps / elapsed
             mr = float(np.mean(ep_rew_buf)) if ep_rew_buf else 0.0
-            mp = float(np.mean(ep_p_buf)) if ep_p_buf else 0.0
-            my = float(np.mean(ep_y_buf)) if ep_y_buf else 0.0
+            maxe = float(np.mean(ep_ax_buf)) if ep_ax_buf else 0.0
+            maye = float(np.mean(ep_ay_buf)) if ep_ay_buf else 0.0
             mroll = float(np.mean(ep_r_buf)) if ep_r_buf else 0.0
             std_v = float(net.log_std.exp().mean().item())
             print(
                 f"  step={num_timesteps:10,d} | FPS={fps:6,.0f} | rew={mr:+6.1f} | "
-                f"pitch_err={mp:4.1f} yaw_err={my:4.1f} roll={mroll:4.1f} deg/s | std={std_v:.3f} lr={cur_lr:.1e}",
+                f"ax_err={maxe:4.2f} ay_err={maye:4.2f} m/s^2 | roll={mroll:4.1f} deg/s | std={std_v:.3f}",
                 flush=True,
             )
             if mr > best_rew and ep_rew_buf:
                 best_rew = mr
                 ckpt = dict(
+                    mode="overload_xy",
                     policy_net_state_dict=net.policy_net.state_dict(),
                     action_net_state_dict=net.action_net.state_dict(),
                     value_net_state_dict=net.value_net_mlp.state_dict(),
@@ -280,16 +278,15 @@ def main():
                     obs_frame_dim=env.obs_frame_dim,
                     actor_dim=env.actor_dim,
                     critic_dim=env.critic_dim,
-                    cmd_rate_max=env.cmd_rate_max,
+                    cmd_accel_max=env.cmd_accel_max,
                     num_timesteps=num_timesteps,
                     mean_reward=mr,
-                    pitch_err_dps=mp,
-                    yaw_err_dps=my,
+                    ax_err_ms2=maxe,
+                    ay_err_ms2=maye,
                     roll_dps=mroll,
                 )
                 torch.save(ckpt, str(run_dir / "best_inner_loop.pt"))
 
-    # Final acceptance test
     best_ckpt = torch.load(str(run_dir / "best_inner_loop.pt"), map_location=device)
     net.policy_net.load_state_dict(best_ckpt["policy_net_state_dict"])
     net.action_net.load_state_dict(best_ckpt["action_net_state_dict"])
@@ -303,7 +300,7 @@ def main():
         json.dumps(dict(best_reward=best_rew, step_responses=summary), indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    print(f"\n[Stage 1 DONE] Saved best inner-loop controller to: {run_dir / 'best_inner_loop.pt'}", flush=True)
+    print(f"\n[Stage 1 DONE] Saved best overload inner-loop controller to: {run_dir / 'best_inner_loop.pt'}", flush=True)
 
 
 if __name__ == "__main__":
