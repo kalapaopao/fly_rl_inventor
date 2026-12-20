@@ -46,6 +46,8 @@ class RlPolicyFlightLoop:
         self.mode = f"rl_{self.tag}"
 
         self.is_hierarchical = False
+        self.step_on_rail = True
+        self.trained_fin_neutral_mode = "cad_zero"
         hier_path = self.model_dir / f"{self.tag}_outer_loop.pt"
         model_path = self.model_dir / f"{self.tag}_model.zip"
         norm_path = self.model_dir / f"{self.tag}_vecnorm.pkl"
@@ -63,13 +65,16 @@ class RlPolicyFlightLoop:
             self.obs_stack = int(outer_ckpt.get("obs_stack", 10))
             self.critic_dim = 0
             self.obs_history: deque = deque(maxlen=self.obs_stack)
+            self._outer_feature_version = int(outer_ckpt.get("outer_feature_version", 1))
+            self.trained_fin_neutral_mode = str(outer_ckpt.get("fin_neutral_mode", "cad_zero"))
+            outer_hid = int(outer_ckpt.get("outer_hidden_dim", 128))
             self._outer_net = torch.nn.Sequential(
-                torch.nn.Linear(int(outer_ckpt["actor_dim"]), 128),
+                torch.nn.Linear(int(outer_ckpt["actor_dim"]), outer_hid),
                 torch.nn.Tanh(),
-                torch.nn.Linear(128, 128),
+                torch.nn.Linear(outer_hid, outer_hid),
                 torch.nn.Tanh(),
             )
-            self._outer_head = torch.nn.Linear(128, 2)
+            self._outer_head = torch.nn.Linear(outer_hid, 2)
             self._outer_net.load_state_dict(outer_ckpt["policy_net_state_dict"])
             self._outer_head.load_state_dict(outer_ckpt["action_net_state_dict"])
             self._outer_net.eval(); self._outer_head.eval()
@@ -156,6 +161,10 @@ class RlPolicyFlightLoop:
         self.action_queue = deque()
         self._rng = np.random.default_rng(self.seed ^ 0x524C3344)
 
+        from simulation_randomization import settings as rand_settings
+        _pc_nom = rand_settings().get("perception_and_contact", {})
+        _cam_p_nom = float(self.link_cfg.get("camera_pitch_offset_deg", _pc_nom.get("camera_pitch_offset_deg", {}).get("value", 0.0)))
+        _cam_y_nom = float(self.link_cfg.get("camera_yaw_offset_deg", _pc_nom.get("camera_yaw_offset_deg", {}).get("value", 0.0)))
         self.vision.reset(
             seed=self.seed ^ 0x564953,
             fps=80.0,
@@ -164,8 +173,8 @@ class RlPolicyFlightLoop:
             uart_delay_ms=0.0,
             pixel_jitter_px=float(self.link_cfg.get("vision_pixel_jitter_px", 1.5)),
             dropout_prob=float(self.link_cfg.get("vision_dropout_prob", 0.03)),
-            cam_pitch_off_deg=0.0,
-            cam_yaw_off_deg=0.0,
+            cam_pitch_off_deg=_cam_p_nom,
+            cam_yaw_off_deg=_cam_y_nom,
             invert_180=self.invert_180,
         )
         self.prev_action = np.zeros(4, dtype=np.float64)
@@ -177,8 +186,21 @@ class RlPolicyFlightLoop:
         self.obs_history.clear()
         if getattr(self, "is_hierarchical", False):
             self._inner_history.clear()
+            self._v_launch_int = 0.0
+            self._drag_decel_ema = 0.0
+            self._lam_dot_x = 0.0
+            self._lam_dot_y = 0.0
+            self._vis_mem_dx = 0.0
+            self._vis_mem_dy = 0.0
+            self._vis_mem_r = 0.0
+            self._vis_seen_ever = 0.0
+            _cs = camera_settings()
+            self._cam_sx = 5.0 * (float(_cs["width"]) / (2.0 * float(_cs["sensor"]["fx"])))
+            self._cam_sy = 5.0 * (float(_cs["height"]) / (2.0 * float(_cs["sensor"]["fy"])))
+            self._gyro_sign_x = 1.0 if self.invert_180 else -1.0
+            self._gyro_sign_y = -1.0 if self.invert_180 else 1.0
         self.frozen_on_impact = False
-        self._next_ctrl_t = 0.0
+        self._next_ctrl_t = self.control_dt
         self._body_id = None
         self._dof_adr = 0
         self._prev_v_origin = None
@@ -259,7 +281,7 @@ class RlPolicyFlightLoop:
         self._last_target_deg = np.zeros(4, dtype=np.float64)
         self.servos.set_command_deg(self._last_target_deg)
 
-    def step(self, m, d, sim_time_s: float, dt_s: float, imu_row=None):
+    def step(self, m, d, sim_time_s: float, dt_s: float, imu_row=None, on_rail_override: bool | None = None):
         self._init_model_ids(m, d)
         t_cur = float(sim_time_s)
         if self.frozen_on_impact:
@@ -268,13 +290,18 @@ class RlPolicyFlightLoop:
             fin_deg = self.servos.step(t_cur, float(dt_s))
             return np.radians(fin_deg)
 
-        # Estimate on-rail state from slider position or early flight time
-        on_rail = False
-        if self._rail_slider_id is not None and self._rail_slider_id >= 0:
-            qadr = int(m.jnt_qposadr[self._rail_slider_id])
-            on_rail = bool(d.qpos[qadr] < 0.495 and t_cur < 0.25)
+        # Exact on-rail state from LaunchSession if provided, else fallback to slider position
+        if on_rail_override is not None:
+            on_rail = bool(on_rail_override)
+        else:
+            on_rail = False
+            if self._rail_slider_id is not None and self._rail_slider_id >= 0:
+                qadr = int(m.jnt_qposadr[self._rail_slider_id])
+                on_rail = bool(d.qpos[qadr] < 0.495 and t_cur < 0.25)
 
-        # Track true base-origin velocity for physical on-rail proper acceleration (matches Warp GPU & real ICM-42688)
+        # True base-origin proper acceleration (a_world - g) in body frame:
+        # avoids MuJoCo mj_forward's unphysical explicit-qacc fin-actuator spike on CPU
+        # and matches both Warp GPU training and real ICM-42688-P (16g full-scale limit).
         v_origin_now = d.qvel[self._dof_adr : self._dof_adr + 3].copy()
         a_kin_world = (v_origin_now - self._prev_v_origin) / max(float(dt_s), 1e-6)
         self._prev_v_origin = v_origin_now
@@ -285,14 +312,20 @@ class RlPolicyFlightLoop:
                 g_raw = np.array([imu_row["measured_gyro_x"], imu_row["measured_gyro_y"], imu_row["measured_gyro_z"]], dtype=np.float64)
             else:
                 g_raw = np.asarray(imu_row.get("imu_gyro_rad_s", imu_row.get("gyro_rad_s", [0.0, 0.0, 0.0])), dtype=np.float64)
-            if "measured_accel_x" in imu_row:
-                a_raw = np.array([imu_row["measured_accel_x"], imu_row["measured_accel_y"], imu_row["measured_accel_z"]], dtype=np.float64)
-            else:
-                a_raw = np.asarray(imu_row.get("imu_accel_m_s2", imu_row.get("accel_m_s2", [0.0, 0.0, 0.0])), dtype=np.float64)
             R_now = d.xmat[self._body_id].reshape(3, 3)
-            if on_rail:
-                # On the kinematic rail, mj_forward omits elastic catapult accel; compute true proper accel (a - g) in body frame
-                a_raw = R_now.T @ (a_kin_world - np.array([0.0, 0.0, -9.81], dtype=np.float64))
+            a_phys = R_now.T @ (a_kin_world - np.array([0.0, 0.0, -9.81], dtype=np.float64))
+            # Preserve real ICM-42688-P noise & bias from imu_row when truth_accel is available
+            if "measured_accel_x" in imu_row and "truth_accel_x" in imu_row and not on_rail:
+                a_err = np.array([
+                    imu_row["measured_accel_x"] - imu_row["truth_accel_x"],
+                    imu_row["measured_accel_y"] - imu_row["truth_accel_y"],
+                    imu_row["measured_accel_z"] - imu_row["truth_accel_z"],
+                ], dtype=np.float64)
+                # Ignore err if truth_accel itself was saturated by explicit-qacc spike
+                if np.all(np.abs(a_err) < 5.0):
+                    a_phys = a_phys + a_err
+            # Enforce ICM-42688-P 16g full-scale saturation (exact match to Warp GPU & hardware)
+            a_raw = np.clip(a_phys, -156.9064, 156.9064)
             self.imu_spi.push(t_cur, g_raw)
             g_filt = self.imu_spi.poll(t_cur)
             if g_filt is None:
@@ -314,16 +347,54 @@ class RlPolicyFlightLoop:
 
         # 3. Run 50 Hz RL PPO policy inference (end-to-end SB3 or Stage 1+2 hierarchical)
         if t_cur + 1e-9 >= self._next_ctrl_t:
-            self._next_ctrl_t += self.control_dt
+            while self._next_ctrl_t <= t_cur + 1e-9:
+                self._next_ctrl_t += self.control_dt
             if self.is_hierarchical:
                 import torch
                 frame = self._build_obs(t_cur, on_rail)
+                if getattr(self, "_outer_feature_version", 1) >= 2:
+                    # Mask absolute sim_time & update 100% onboard flight-memory features
+                    frame = frame.copy()
+                    frame[20] = 0.0
+                    a_fwd = float(np.clip(-self.last_accel[2], 0.0, 600.0))
+                    if on_rail:
+                        self._v_launch_int += a_fwd * self.control_dt
+                        self._drag_decel_ema = 0.0
+                    else:
+                        drag_n = float(np.clip(self.last_accel[2] / 5.0, -3.0, 5.0))
+                        self._drag_decel_ema = 0.88 * self._drag_decel_ema + 0.12 * drag_n
+                    v = self.last_vis
+                    det = bool(v["detected"] > 0.5)
+                    if det:
+                        raw_lx = float(np.clip(self._cam_sx * v["vdx"] + self._gyro_sign_x * self.last_gyro[1], -3.0, 3.0))
+                        raw_ly = float(np.clip(self._cam_sy * v["vdy"] + self._gyro_sign_y * self.last_gyro[0], -3.0, 3.0))
+                        self._lam_dot_x = 0.55 * self._lam_dot_x + 0.45 * raw_lx
+                        self._lam_dot_y = 0.55 * self._lam_dot_y + 0.45 * raw_ly
+                        self._vis_mem_dx = float(v["dx"])
+                        self._vis_mem_dy = float(v["dy"])
+                        self._vis_mem_r = float(v["r_norm"])
+                        self._vis_seen_ever = 1.0
+                    else:
+                        self._lam_dot_x *= 0.85
+                        self._lam_dot_y *= 0.85
                 if not self.obs_history:
                     for _ in range(self.obs_stack):
                         self.obs_history.append(frame.copy())
                 else:
                     self.obs_history.append(frame.copy())
                 raw_outer = np.concatenate(list(self.obs_history), axis=0).astype(np.float64)
+                if getattr(self, "_outer_feature_version", 1) >= 2:
+                    extra = np.array([
+                        np.clip((self._v_launch_int - 18.63) / 3.0, -3.0, 3.0),
+                        np.clip(self._drag_decel_ema, -3.0, 5.0),
+                        np.clip(self._lam_dot_x, -3.0, 3.0),
+                        np.clip(self._lam_dot_y, -3.0, 3.0),
+                        np.clip(self._vis_mem_dx, -1.5, 1.5),
+                        np.clip(self._vis_mem_dy, -1.5, 1.5),
+                        np.clip(self._vis_mem_r, 0.0, 1.0),
+                        self._vis_seen_ever,
+                    ], dtype=np.float64)
+                    raw_outer = np.concatenate([raw_outer, extra], axis=0)
                 norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
                 with torch.no_grad():
                     o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)

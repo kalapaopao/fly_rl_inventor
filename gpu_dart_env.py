@@ -1239,13 +1239,14 @@ class GpuDartVecEnv:
         ls = self.rand_cfg["launch_speed"]
         if ls.get("distance_matched", False):
             v_nom = float(ls["ref_speed_m_s"]) + float(ls["slope_m_s_per_m"]) * (radius - float(ls["ref_radius_m"]))
-            scat = float(ls["scatter_m_s"]) if (ls.get("randomization_enabled", True) and dr) else 0.0
+            scat = float(ls["scatter_m_s"]) * cur if (ls.get("randomization_enabled", True) and dr) else 0.0
             speed = (v_nom + self._u(n, -scat, scat)).clamp(float(ls["range_m_s"][0]), float(ls["range_m_s"][1]))
         else:
             speed = torch.full((n,), float(ls["value_m_s"]), device=dev, dtype=dt)
 
         if self.backend == "warp" and not ls.get("distance_matched",False) and ls.get("randomization_enabled",False) and dr:
-            speed = self._u(n,*ls["range_m_s"])
+            v_fixed = float(ls["value_m_s"])
+            speed = v_fixed + cur * (self._u(n, *ls["range_m_s"]) - v_fixed)
 
         # 3. Body dynamics randomization -> exact composite mass, CoM, inertia
         bd = self.rand_cfg["body_dynamics"]
@@ -1354,12 +1355,14 @@ class GpuDartVecEnv:
         else:
             # 6. Weather & wind (smooth scaling with curriculum_level, matching DartGlideEnv)
             wc = self.rand_cfg["weather"]
-            if dr and wc.get("randomization_enabled", False):
-                T_c = self._u(n, *wc["temperature_C"]["range"])
-                P_pa = self._u(n, *wc["pressure_Pa"]["range"])
+            t_nom = float(wc["temperature_C"]["value"])
+            p_nom = float(wc["pressure_Pa"]["value"])
+            if dr and wc.get("randomization_enabled", False) and cur > 1e-6:
+                T_c = t_nom + cur * (self._u(n, *wc["temperature_C"]["range"]) - t_nom)
+                P_pa = p_nom + cur * (self._u(n, *wc["pressure_Pa"]["range"]) - p_nom)
             else:
-                T_c = torch.full((n,), float(wc["temperature_C"]["value"]), device=dev, dtype=dt)
-                P_pa = torch.full((n,), float(wc["pressure_Pa"]["value"]), device=dev, dtype=dt)
+                T_c = torch.full((n,), t_nom, device=dev, dtype=dt)
+                P_pa = torch.full((n,), p_nom, device=dev, dtype=dt)
             T_k = T_c + 273.15
             self.rho[env_ids] = P_pa / (287.058 * T_k)
             self.mu_air[env_ids] = 1.458e-6 * (T_k ** 1.5) / (T_k + 110.4)
@@ -1427,20 +1430,22 @@ class GpuDartVecEnv:
         self.imu_uplink_ms[env_ids] = (imu_ms + uart_ms) * d_scale
 
         pc = self.rand_cfg["perception_and_contact"]
+        cp_nom = float(pc["camera_pitch_offset_deg"]["value"])
+        cy_nom = float(pc["camera_yaw_offset_deg"]["value"])
         if dr and pc.get("randomization_enabled", False):
-            cp_deg = cur * self._u(n, *pc["camera_pitch_offset_deg"]["range"])
-            cy_deg = cur * self._u(n, *pc["camera_yaw_offset_deg"]["range"])
+            cp_deg = cp_nom + cur * (self._u(n, *pc["camera_pitch_offset_deg"]["range"]) - cp_nom)
+            cy_deg = cy_nom + cur * (self._u(n, *pc["camera_yaw_offset_deg"]["range"]) - cy_nom)
             self.vis_jitter_px[env_ids] = cur * self._u(n, *pc["vision_pixel_jitter_px"]["range"])
             self.vis_drop_prob[env_ids] = cur * self._u(n, *pc["vision_dropout_prob"]["range"])
         else:
-            cp_deg = torch.zeros(n, device=dev, dtype=dt)
-            cy_deg = torch.zeros(n, device=dev, dtype=dt)
+            cp_deg = torch.full((n,), cp_nom, device=dev, dtype=dt)
+            cy_deg = torch.full((n,), cy_nom, device=dev, dtype=dt)
             self.vis_jitter_px[env_ids] = 0.0
             self.vis_drop_prob[env_ids] = 0.0
 
         if self.backend == "warp" and not (dr and pc.get("randomization_enabled",False)):
-            cp_deg[:] = float(pc["camera_pitch_offset_deg"]["value"])
-            cy_deg[:] = float(pc["camera_yaw_offset_deg"]["value"])
+            cp_deg[:] = cp_nom
+            cy_deg[:] = cy_nom
             self.vis_jitter_px[env_ids] = float(pc["vision_pixel_jitter_px"]["value"])
             self.vis_drop_prob[env_ids] = float(pc["vision_dropout_prob"]["value"])
         if self.backend == "warp":
@@ -1495,11 +1500,11 @@ class GpuDartVecEnv:
                 muzzle_pos[:, 2] = SUPPORT_FOOT_Z_M + launch_h - R_ship[:, 2, :] @ support_offset
             slider_m = float(rc.get("slider_mass_kg", 0.045))
             mu_spec = rc.get("rail_friction_mu", 0.06)
-            if isinstance(mu_spec, dict) and dr:
-                mu_r = self._u(n, *mu_spec["range"])
+            mu_fixed = float(mu_spec.get("value", 0.06)) if isinstance(mu_spec, dict) else float(mu_spec)
+            if isinstance(mu_spec, dict) and dr and cur > 1e-6:
+                mu_r = mu_fixed + cur * (self._u(n, *mu_spec["range"]) - mu_fixed)
             else:
-                mu_fixed = float(mu_spec.get("value",.06)) if isinstance(mu_spec,dict) else float(mu_spec)
-                mu_r = torch.full((n,), mu_fixed if self.backend == "warp" else .06, device=dev, dtype=dt)
+                mu_r = torch.full((n,), mu_fixed if self.backend == "warp" else 0.06, device=dev, dtype=dt)
             start_pos = muzzle_pos - L * direction
             m_rail = m_tot + slider_m
             sin_p = direction[:, 2]
@@ -1596,10 +1601,15 @@ class GpuDartVecEnv:
         n = ids.numel()
         def sample(node, random):
             return self._u(n, *node["range"]) if random else torch.full((n,), float(node["value"]), device=self.device, dtype=self.dtype)
+        def sample_lerp(node, random):
+            nom = torch.full((n,), float(node["value"]), device=self.device, dtype=self.dtype)
+            if not random or cur <= 1e-6:
+                return nom
+            return nom + cur * (self._u(n, *node["range"]) - nom)
         random = bool(dr and c["randomization_enabled"])
-        T = sample(c["temperature_C"], random)
-        RH = sample(c["relative_humidity_pct"], random)
-        P = sample(c["pressure_Pa"], random)
+        T = sample_lerp(c["temperature_C"], random)
+        RH = sample_lerp(c["relative_humidity_pct"], random)
+        P = sample_lerp(c["pressure_Pa"], random)
         self.temperature_C[ids], self.relative_humidity_pct[ids], self.pressure_Pa[ids] = T, RH, P
         kelvin = T + 273.15
         vapor = RH * .01 * 611.21 * torch.exp((18.678 - T / 234.5) * T / (257.14 + T))
@@ -2400,7 +2410,8 @@ class GpuDartVecEnv:
         )
         # Sim2Real terminal vision reward (DESCENT ONLY, bounded weight 0.35/step so the policy
         # can NEVER farm vision points by nosing down early during ascent and crashing short):
-        dy_err = (self.vis_dy + 0.55).abs().sub(0.28).clamp(min=0.0)
+        # With -3 deg downward camera tilt, dead-center plate trajectories sit around vis_dy ~ [-0.45, +0.25].
+        dy_err = (self.vis_dy + 0.10).abs().sub(0.35).clamp(min=0.0)
         r_vis = torch.where(
             vis_ok & (~is_asc),
             0.35

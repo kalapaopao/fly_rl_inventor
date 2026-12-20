@@ -85,13 +85,18 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         amax = self.cmd_accel_max
         ax_cmd = self._u(n, -amax, amax)
         ay_cmd = self._u(n, -amax, amax)
-        # 20% pure zero-overload hold (0, 0) for rock-solid ballistic straight glide
-        hold = torch.rand(n, device=dev, dtype=dt, generator=self.gen) < 0.20
-        ax_cmd = torch.where(hold, torch.zeros_like(ax_cmd), ax_cmd)
-        ay_cmd = torch.where(hold, torch.zeros_like(ay_cmd), ay_cmd)
+        u_mode = torch.rand(n, device=dev, dtype=dt, generator=self.gen)
+        # 15% pure zero-overload hold (0, 0) for rock-solid straight glide
+        hold = u_mode < 0.15
+        # 30% pure high-agility lateral snap-turn (ay=0) to unlock maximum uncoupled yaw/lateral G
+        pure_x = (u_mode >= 0.15) & (u_mode < 0.45)
+        # 20% pure vertical pull-up / push-down (ax=0)
+        pure_y = (u_mode >= 0.45) & (u_mode < 0.65)
+        ax_cmd = torch.where(hold | pure_y, torch.zeros_like(ax_cmd), ax_cmd)
+        ay_cmd = torch.where(hold | pure_x, torch.zeros_like(ay_cmd), ay_cmd)
         self.cmd_accel_xy[env_ids] = torch.stack((ax_cmd, ay_cmd), dim=-1)
-        # Switch command every 0.30s ~ 0.50s (15 ~ 25 control steps)
-        self.cmd_timer_steps[env_ids] = torch.randint(15, 26, (n,), device=dev, generator=self.gen)
+        # Switch command every 0.30s ~ 0.60s (15 ~ 30 control steps) so sustained max-G turns build fully
+        self.cmd_timer_steps[env_ids] = torch.randint(15, 31, (n,), device=dev, generator=self.gen)
 
     @torch.no_grad()
     def reset_idx(self, env_ids: torch.Tensor):
@@ -110,7 +115,7 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         pitch0 = self._u(n, -35.0, 35.0)
         yaw0 = torch.zeros(n, device=dev, dtype=dt)
         roll0 = self._u(n, -20.0 * max(0.25, cur), 20.0 * max(0.25, cur))
-        spd0 = self._u(n, 10.5, 19.0)
+        spd0 = self._u(n, 12.0, 19.2)
 
         q0 = _ship_quat_batch_t(yaw0, pitch0, roll0, invert_180=self.invert_180)
         R0 = _quat_to_mat_t(q0)
@@ -214,20 +219,24 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         err_ay = (accel_mean[:, 1] - self.cmd_accel_xy[:, 1]).abs()
         err_r = self.omega_b[:, 2].abs()
 
-        # Symmetric, sharp high-agility overload tracking + ironclad zero-roll + wings-level
-        r_ax = 2.0 * torch.exp(-((err_ax / 1.10) ** 2)) - 0.15 * err_ax.clamp(max=12.0)
-        r_ay = 2.0 * torch.exp(-((err_ay / 1.10) ** 2)) - 0.15 * err_ay.clamp(max=12.0)
-        r_roll = 1.2 * torch.exp(-((err_r / 0.15) ** 2)) - 0.20 * err_r.clamp(max=4.0) - 0.25 * (self.last_g_body[:, 0] ** 2)
+        # High-agility overload tracking: wide Gaussian + strong linear gradient so the policy
+        # pushes all the way to the physical aerodynamic limit (3.5~5.5 m/s^2) instead of settling at 2.2 m/s^2.
+        r_ax = 2.6 * torch.exp(-((err_ax / 1.80) ** 2)) - 0.38 * err_ax.clamp(max=12.0)
+        r_ay = 2.6 * torch.exp(-((err_ay / 1.80) ** 2)) - 0.38 * err_ay.clamp(max=12.0)
+        # Keep roll well controlled without starving aggressive lateral turns
+        r_roll = 0.85 * torch.exp(-((err_r / 0.30) ** 2)) - 0.14 * err_r.clamp(max=4.0) - 0.15 * (self.last_g_body[:, 0] ** 2)
 
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
-        r_smooth = -0.025 * da2 - 0.005 * a2
+        r_smooth = -0.012 * da2 - 0.002 * a2
 
         R_end = _quat_to_mat_t(self.q_bw)
         wind_end = self._wind_at(self.sim_time)
         v_air_b = torch.bmm(R_end.transpose(1, 2), (self.v_com - wind_end).unsqueeze(-1)).squeeze(-1)
         aoa_deg = torch.atan2(-v_air_b[:, 1], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
-        r_stall = -0.05 * (aoa_deg - 22.0).clamp(min=0.0)
+        beta_deg = torch.atan2(v_air_b[:, 0], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
+        total_ang = torch.hypot(aoa_deg, beta_deg)
+        r_stall = -0.03 * (total_ang - 26.0).clamp(min=0.0)
 
         nonfinite = (
             (~torch.isfinite(self.x_com).all(dim=-1))

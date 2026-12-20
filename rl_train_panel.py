@@ -497,13 +497,38 @@ class RlTrainPanel:
         self._load_history_from_dir(Path(resume_dir))
 
     def _parse_log_line(self, line: str):
-        # Detect active run directory from train_rl.py startup line
-        m_run = re.search(r"(?:Starting new PPO run in|Resuming run from)\s+([^\s(]+)", line)
+        # Detect active run directory from train_rl.py / train_rl_gpu.py / train_outer_loop_gpu.py startup line
+        m_run = re.search(
+            r"(?:Starting new PPO run in|Resuming run from|\[Stage 2 (?:New|Resume)\])\s+([^\s(]+)",
+            line,
+        )
         if m_run:
             p = Path(m_run.group(1))
             if p.exists():
                 self._active_run_dir = p
                 self._last_hist_mtime = 0.0
+        # Live fallback progress parser for Stage 2 stdout (works even before live_train_status.json updates)
+        m_s2 = re.search(r"step=\s*([0-9,]+)\s+cur=([0-9.]+)\s*\|\s*FPS=\s*([0-9,]+)", line)
+        if m_s2:
+            step_v = int(m_s2.group(1).replace(",", ""))
+            cur_v = float(m_s2.group(2))
+            fps_v = float(m_s2.group(3).replace(",", ""))
+            tot_v = max(1, int(self.var_total_steps.get()))
+            self.progress["value"] = min(100.0, 100.0 * step_v / tot_v)
+            he = self._hist_eval
+            hit_s = f"{he['hit'][-1]:.1f}%" if he["hit"] else "--"
+            bhit_s = f"{he['base_hit'][-1]:.1f}%" if he["base_hit"] else hit_s
+            cep_s = f"{he['cep'][-1]:.2f}m" if he["cep"] else "--"
+            self.lbl_kpi.configure(
+                text=(
+                    f"步数: {step_v:,} / {tot_v:,} ({100.0*step_v/tot_v:.1f}%)  |  "
+                    f"速度: {fps_v:.0f} FPS  |  "
+                    f"课程难度: {cur_v:.2f}  |  "
+                    f"基地命中: {bhit_s}  |  顶板命中: {hit_s}  |  机头CEP: {cep_s}"
+                )
+            )
+            if self._active_run_dir is not None:
+                self._load_history_from_dir(self._active_run_dir)
         # Trigger fresh metrics_history.jsonl sync right after any Eval line
         if "[Eval @" in line and self._active_run_dir is not None:
             if self._load_history_from_dir(self._active_run_dir):
@@ -697,7 +722,7 @@ class RlTrainPanel:
                 messagebox.showerror("参数无效", "Batch size须整除并行环境数×16的rollout大小。")
                 return
             if is_hier:
-                self._append_log("[Warp 分层] 冻结 Stage 1 过载内环 + 训练 2 维视觉外环，自动课程 0.0 -> 0.15 -> 0.30 -> 0.50 -> 0.75 -> 1.0。\n")
+                self._append_log("[Warp 分层 v2] 冻结 Stage 1 过载内环 + 256×256 机载记忆/惯性LOS视觉外环（支持起始难度 1.25 全难度混合直训，周期评估直接考 cur=1.00 满难度）。\n")
             else:
                 cmd += ["--backend", "warp"]
                 self._append_log("[Warp] 刚体/接触由 MuJoCo Warp 求解；气动、传感器和 PPO 仍为混合链路。周期评估使用同一 Warp 碰撞/rail/DR 环境；不运行旧 CPU 评估。\n")

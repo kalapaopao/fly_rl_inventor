@@ -158,8 +158,12 @@ def apply_model_domain_randomization(model,domain):
             model.geom_friction[gid,0]=float(pc['landing_plate_friction'])
         cid=mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_BODY,'gc4653_mount')
         if cid>=0:
-            pitch_r=np.radians(float(pc['camera_pitch_offset_deg']))
-            yaw_r=np.radians(float(pc['camera_yaw_offset_deg']))
+            # camera_pitch_offset_deg < 0 means pitch DOWN in upright camera frame.
+            # When the ship is inverted 180 deg around Z_body, +X_body=left and +Y_body=down,
+            # so flipping the pitch/yaw sign keeps the MuJoCo 3D camera consistent with RL vision.
+            inv_sign=-1.0 if bool(domain.get('invert_ship_180',True)) else 1.0
+            pitch_r=np.radians(inv_sign*float(pc['camera_pitch_offset_deg']))
+            yaw_r=np.radians(inv_sign*float(pc['camera_yaw_offset_deg']))
             # Apply small pitch (about +X) and yaw (about +Y) misalignment quaternion
             qp=np.array([np.cos(pitch_r/2),np.sin(pitch_r/2),0.,0.])
             qy=np.array([np.cos(yaw_r/2),0.,np.sin(yaw_r/2),0.])

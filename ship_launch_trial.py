@@ -275,6 +275,8 @@ def run_once(argv=None):
                 pc=domain_sampled['perception_and_contact']
                 link_cfg['vision_pixel_jitter_px']=pc['vision_pixel_jitter_px']
                 link_cfg['vision_dropout_prob']=pc['vision_dropout_prob']
+                link_cfg['camera_pitch_offset_deg']=pc['camera_pitch_offset_deg']
+                link_cfg['camera_yaw_offset_deg']=pc['camera_yaw_offset_deg']
             inv_180=bool(rail_meta and rail_meta.get('invert_ship_180',True))
             controller=RlPolicyFlightLoop(args.rl_model,link_cfg,tag=args.rl_tag,seed=args.seed,invert_180=inv_180)
         elif args.ctrl_mode!='open_loop':
@@ -298,6 +300,8 @@ def run_once(argv=None):
                 pc=domain_sampled['perception_and_contact']
                 link_cfg['vision_pixel_jitter_px']=pc['vision_pixel_jitter_px']
                 link_cfg['vision_dropout_prob']=pc['vision_dropout_prob']
+                link_cfg['camera_pitch_offset_deg']=pc['camera_pitch_offset_deg']
+                link_cfg['camera_yaw_offset_deg']=pc['camera_yaw_offset_deg']
             if rail_meta and rail_meta.get('invert_ship_180'):
                 link_cfg['camera_inverted_180']=True
             controller=VisionMcuFlightLoop(link_cfg,mode=args.ctrl_mode,seed=args.seed,camera=vision_camera,detector=det,external_vision_source=ext_vision)

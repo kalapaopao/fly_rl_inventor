@@ -20,8 +20,8 @@ import numpy as np
 import torch
 
 from dart_rl_env import build_fast_scene_bundle
-from outer_loop_env import OuterLoopGuidedEnv
-from train_rl import STOP_FLAG_PATH, save_training_curves
+from outer_loop_env import OUTER_FEATURE_VERSION, OuterLoopGuidedEnv
+from train_rl import STOP_FLAG_PATH, save_training_curves, write_live_status
 from train_rl_gpu import GpuAsymmetricActorCritic, TorchRunningMeanStd
 
 ROOT = Path(__file__).resolve().parent
@@ -57,18 +57,21 @@ def evaluate_outer(
     curriculum: float,
     n_episodes: int = 50,
     outer_obs_stack: int = 10,
+    feature_version: int = OUTER_FEATURE_VERSION,
 ) -> dict:
     n = max(1, int(n_episodes))
+    eval_cur = 1.0 if curriculum > 1.05 else float(curriculum)
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt,
         num_envs=n,
         device="cuda",
-        curriculum_level=curriculum,
+        curriculum_level=eval_cur,
         use_rail=True,
-        domain_randomization=(curriculum > 0.0),
+        domain_randomization=(eval_cur > 0.0),
         seed=99999,
         scene_bundle=scene_bundle,
         outer_obs_stack=outer_obs_stack,
+        feature_version=feature_version,
     )
     obs = env.reset_all()
     done_once = np.zeros(n, dtype=bool)
@@ -118,7 +121,7 @@ def evaluate_outer(
     return dict(
         episodes=n,
         eval_backend="warp_hierarchical",
-        curriculum=float(curriculum),
+        curriculum=float(eval_cur),
         hit_rate_pct=plate_pct,
         base_hit_rate_pct=base_pct,
         base_only_rate_pct=base_only_pct,
@@ -149,6 +152,8 @@ def _save_outer_checkpoint(
     critic_dim: int,
     state: dict,
     num_timesteps: int,
+    feature_version: int = OUTER_FEATURE_VERSION,
+    actor_hidden: int = 256,
 ):
     ckpt = dict(
         inner_ckpt=str(Path(inner_ckpt).resolve()),
@@ -168,6 +173,8 @@ def _save_outer_checkpoint(
         obs_stack=int(obs_stack),
         actor_dim=int(actor_dim),
         critic_dim=int(critic_dim),
+        outer_feature_version=int(feature_version),
+        outer_hidden_dim=int(actor_hidden),
         curriculum=float(state.get("curriculum_level", 0.0)),
         num_timesteps=int(num_timesteps),
     )
@@ -249,22 +256,26 @@ def main():
         if not inner_ckpt.exists():
             inner_ckpt = _find_latest_inner_ckpt()
         obs_stack = int(resume_ckpt.get("obs_stack", args.obs_stack))
+        feature_version = int(resume_ckpt.get("outer_feature_version", 1))
+        actor_hidden = int(resume_ckpt.get("outer_hidden_dim", 128))
         cur = float(state.get("curriculum_level", resume_ckpt.get("curriculum", 0.0)))
         if args.init_curriculum >= 0.0:
-            cur = float(np.clip(args.init_curriculum, 0.0, 1.0))
+            cur = float(np.clip(args.init_curriculum, 0.0, 1.25))
         num_timesteps = int(state.get("num_timesteps", resume_ckpt.get("num_timesteps", 0)))
         state["curriculum_level"] = round(cur, 3)
         state["use_curriculum"] = use_curriculum
         state["physics_backend"] = "warp_hierarchical"
         state["eval_backend"] = "warp_hierarchical"
-        print(f"[Stage 2 Resume] {run_dir} (steps={num_timesteps:,}, cur={cur:.2f}, inner={inner_ckpt.name})", flush=True)
+        print(f"[Stage 2 Resume] {run_dir} (steps={num_timesteps:,}, cur={cur:.2f}, v={feature_version}, hid={actor_hidden}, inner={inner_ckpt.name})", flush=True)
     else:
         inner_ckpt = Path(args.inner_ckpt).resolve() if args.inner_ckpt else _find_latest_inner_ckpt()
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = (MODELS_ROOT / (args.run_name or f"outer_hier_{stamp}")).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         obs_stack = max(1, int(args.obs_stack))
-        cur = (0.0 if use_curriculum else 1.0) if args.init_curriculum < 0.0 else float(np.clip(args.init_curriculum, 0.0, 1.0))
+        feature_version = OUTER_FEATURE_VERSION
+        actor_hidden = 256
+        cur = (0.0 if use_curriculum else 1.25) if args.init_curriculum < 0.0 else float(np.clip(args.init_curriculum, 0.0, 1.25))
         num_timesteps = 0
         state = dict(
             run_dir=str(run_dir),
@@ -278,13 +289,15 @@ def main():
             use_curriculum=use_curriculum,
             curriculum_level=round(cur, 3),
             action_space="hierarchical_2d_overload",
+            outer_feature_version=int(feature_version),
+            outer_hidden_dim=int(actor_hidden),
             obs_stack=int(obs_stack),
             num_timesteps=0,
             best_eval_reward=-1e9,
             best_eval_step=-1,
             best_eval_curriculum=-1.0,
         )
-        print(f"[Stage 2 New] {run_dir} (B={args.n_envs}, cur={cur:.2f}, inner={inner_ckpt})", flush=True)
+        print(f"[Stage 2 New] {run_dir} (B={args.n_envs}, cur={cur:.2f}, v={feature_version}, hid={actor_hidden}, inner={inner_ckpt})", flush=True)
 
     scene_bundle = build_fast_scene_bundle(use_rail=True)
     env = OuterLoopGuidedEnv(
@@ -297,9 +310,10 @@ def main():
         seed=args.seed,
         scene_bundle=scene_bundle,
         outer_obs_stack=obs_stack,
+        feature_version=feature_version,
     )
 
-    net = GpuAsymmetricActorCritic(env.actor_dim, env.critic_dim, 2).to(device)
+    net = GpuAsymmetricActorCritic(env.actor_dim, env.critic_dim, 2, actor_hidden=actor_hidden).to(device)
     actor_rms = TorchRunningMeanStd((env.actor_dim,), device=device)
     critic_rms = TorchRunningMeanStd((env.critic_dim,), device=device)
     ret_rms = TorchRunningMeanStd((), device=device)
@@ -337,7 +351,7 @@ def main():
     B = env.num_envs
     T = int(args.n_steps)
     gamma, gae_lambda, clip_range, vf_coef, max_grad_norm = 0.99, 0.95, 0.2, 0.5, 0.5
-    min_log_std = math.log(0.08)
+    min_log_std = math.log(0.10)
 
     buf_actor = torch.zeros((T, B, env.actor_dim), device=device)
     buf_critic = torch.zeros((T, B, env.critic_dim), device=device)
@@ -355,7 +369,7 @@ def main():
         s0, s1 = (bk * B) // 80, ((bk + 1) * B) // 80
         if s1 > s0:
             env.reset_idx(torch.arange(s0, s1, device=device, dtype=torch.long))
-    obs_raw = env.env._build_obs()
+    obs_raw = env.build_obs()
     actor_rms.update(obs_raw["actor"])
     critic_rms.update(obs_raw["critic"])
     obs_actor = actor_rms.normalize(obs_raw["actor"])
@@ -368,8 +382,26 @@ def main():
     last_save_step = num_timesteps
     last_eval_step = num_timesteps
     t0 = time.perf_counter()
+    last_status_t = 0.0
     step0 = num_timesteps
     iteration = 0
+
+    def _push_live_status(running: bool = True):
+        elapsed_s = max(1e-3, time.perf_counter() - t0)
+        fps_now = (num_timesteps - step0) / elapsed_s if num_timesteps > step0 else 0.0
+        write_live_status(dict(
+            running=bool(running),
+            run_dir=str(run_dir),
+            step=int(num_timesteps),
+            total_steps=int(args.total_timesteps),
+            curriculum=round(cur, 3),
+            fps=round(fps_now, 1) if running else 0.0,
+            last_eval=state.get("last_eval"),
+            best_eval=state.get("best_eval_metrics"),
+            wall_time=time.time(),
+        ))
+
+    _push_live_status(running=True)
 
     try:
         while num_timesteps < int(args.total_timesteps):
@@ -494,11 +526,17 @@ def main():
                     flush=True,
                 )
 
+            now = time.perf_counter()
+            if now - last_status_t >= 1.0:
+                last_status_t = now
+                _push_live_status(running=True)
+
             if (num_timesteps - last_save_step) >= int(args.save_freq):
                 last_save_step = num_timesteps
                 _save_outer_checkpoint(
                     run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms,
                     obs_stack, env.actor_dim, env.critic_dim, state, num_timesteps,
+                    feature_version=feature_version, actor_hidden=actor_hidden,
                 )
 
             if (num_timesteps - last_eval_step) >= int(args.eval_freq) or num_timesteps >= int(args.total_timesteps):
@@ -506,13 +544,15 @@ def main():
                 ev = evaluate_outer(
                     inner_ckpt, net, actor_rms, scene_bundle, cur,
                     n_episodes=int(args.eval_episodes), outer_obs_stack=obs_stack,
+                    feature_version=feature_version,
                 )
                 state["last_eval"] = ev
                 hist_rec = dict(type="eval", step=int(num_timesteps), **ev)
                 with (run_dir / "metrics_history.jsonl").open("a", encoding="utf-8") as hf:
                     hf.write(json.dumps(hist_rec, ensure_ascii=False) + "\n")
+                eval_tag = f"cur=1.00(mix1.25)" if cur > 1.05 else f"cur={cur:.2f}"
                 print(
-                    f"  [Eval @ {num_timesteps:,} | cur={cur:.2f} | Hierarchical] hit_rate={ev['hit_rate_pct']:.1f}% "
+                    f"  [Eval @ {num_timesteps:,} | {eval_tag} | Hierarchical-v{feature_version}] hit_rate={ev['hit_rate_pct']:.1f}% "
                     f"(base+plate={ev['base_hit_rate_pct']:.1f}%) | "
                     f"dXYZ=({ev['mean_abs_dx_m']:.3f},{ev['mean_abs_dy_m']:.3f},{ev['mean_abs_dz_m']:.3f})m "
                     f"med3D={ev['median_min_dist_m']:.3f}m | vis={ev['mean_vis_pct']:.0f}% | mean_rew={ev['mean_reward']:.1f}",
@@ -521,39 +561,43 @@ def main():
                 _save_outer_checkpoint(
                     run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms,
                     obs_stack, env.actor_dim, env.critic_dim, state, num_timesteps,
+                    feature_version=feature_version, actor_hidden=actor_hidden,
                 )
-                if cur > state.get("best_eval_curriculum", -1.0) + 1e-6 or (
-                    abs(cur - state.get("best_eval_curriculum", -1.0)) <= 1e-6
+                eval_cur_val = float(ev["curriculum"])
+                if eval_cur_val > state.get("best_eval_curriculum", -1.0) + 1e-6 or (
+                    abs(eval_cur_val - state.get("best_eval_curriculum", -1.0)) <= 1e-6
                     and ev["mean_reward"] > state.get("best_eval_reward", -1e9)
                 ):
                     state["best_eval_reward"] = ev["mean_reward"]
                     state["best_eval_metrics"] = ev
                     state["best_eval_step"] = int(num_timesteps)
-                    state["best_eval_curriculum"] = round(cur, 3)
+                    state["best_eval_curriculum"] = round(eval_cur_val, 3)
                     _save_outer_checkpoint(
                         run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms,
                         obs_stack, env.actor_dim, env.critic_dim, state, num_timesteps,
+                        feature_version=feature_version, actor_hidden=actor_hidden,
                     )
 
                 if use_curriculum and cur < 1.0:
                     if cur < 0.05:
-                        gate = 90.0
+                        gate = 98.0
                     elif cur <= 0.20:
-                        gate = 45.0
+                        gate = 85.0
                     elif cur <= 0.35:
-                        gate = 40.0
+                        gate = 75.0
                     elif cur <= 0.55:
-                        gate = 35.0
+                        gate = 65.0
                     else:
-                        gate = 30.0
-                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 92.0:
+                        gate = 55.0
+                    if ev["hit_rate_pct"] >= gate and ev["base_hit_rate_pct"] >= 95.0:
                         next_c = next((s for s in CURRICULUM_STAGES if s > cur + 1e-6), 1.0)
                         print(f"  [CURRICULUM UP] {cur:.2f} -> {next_c:.2f} (plate={ev['hit_rate_pct']:.1f}% >= {gate:.0f}%)", flush=True)
                         cur = next_c
                         state["curriculum_level"] = round(cur, 3)
                         env.set_curriculum(cur)
                         with torch.no_grad():
-                            net.log_std.fill_(math.log(0.35))
+                            net.log_std.fill_(math.log(0.25))
+                _push_live_status(running=True)
 
             if STOP_FLAG_PATH.exists():
                 print("[Safe Pause] Stop flag detected — saving latest checkpoint and exiting cleanly.", flush=True)
@@ -566,7 +610,9 @@ def main():
         _save_outer_checkpoint(
             run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms,
             obs_stack, env.actor_dim, env.critic_dim, state, num_timesteps,
+            feature_version=feature_version, actor_hidden=actor_hidden,
         )
+        _push_live_status(running=False)
         print(f"[Stage 2 Saved] {run_dir / 'latest_outer_loop.pt'} (steps={num_timesteps:,})", flush=True)
 
 

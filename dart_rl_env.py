@@ -446,9 +446,8 @@ class DartGlideEnv(gym.Env):
         mujoco.mj_resetData(self.m, self.d)
 
         # 2. Sample launch position (radius, sector, height) and attitude (pitch, yaw)
-        #    Keep >=50% geometry & aiming diversity even at curriculum=0.0 so the Actor
-        #    MUST learn closed-loop vision guidance instead of memorizing a fixed 25 m open-loop curve!
-        geom_scale = 0.5 + 0.5 * self.curriculum_level if self.domain_randomization else 0.0
+        #    Scale linearly with curriculum_level so cur=0.15 is genuinely 15% difficulty (matches GPU).
+        geom_scale = self.curriculum_level if self.domain_randomization else 0.0
         pos_cfg = self.rand_cfg["position"]
         att_cfg = self.rand_cfg["attitude"]
         r_ref = float(pos_cfg["reference_radius_m"])
@@ -475,15 +474,25 @@ class DartGlideEnv(gym.Env):
         pitch_deg = pitch_c + (float(rng.uniform(-pitch_h, pitch_h)) if att_cfg["randomize_on_start"] else 0.0)
         yaw_deg = ref_yaw_deg + (float(rng.uniform(-yaw_h, yaw_h)) if att_cfg["randomize_on_start"] else 0.0)
 
-        # 3. Sample distance-matched launch speed v0(R) + domain randomization
-        speed = sample_launch_speed(self.rand_cfg, self._episode_seed, radius_m=radius)
+        # 3. Sample distance-matched launch speed v0(R) + domain randomization (scatter scaled by curriculum)
+        ls_cfg = self.rand_cfg.get("launch_speed", {})
+        if ls_cfg.get("distance_matched", False):
+            v_nom = float(ls_cfg["ref_speed_m_s"]) + float(ls_cfg["slope_m_s_per_m"]) * (radius - float(ls_cfg["ref_radius_m"]))
+            scat = float(ls_cfg.get("scatter_m_s", 0.0)) * (self.curriculum_level if self.domain_randomization else 0.0)
+            v_lo, v_hi = float(ls_cfg["range_m_s"][0]), float(ls_cfg["range_m_s"][1])
+            speed = float(np.clip(v_nom + (float(rng.uniform(-scat, scat)) if scat > 0.0 else 0.0), v_lo, v_hi))
+        else:
+            speed = sample_launch_speed(self.rand_cfg, self._episode_seed, radius_m=radius)
         link_cfg = sample_servo_link(self.rand_cfg, self._episode_seed)
         if not self.domain_randomization:
             link_cfg = {k: (v["value"] if isinstance(v, dict) and "value" in v else v) for k, v in link_cfg.items()}
 
         init_roll_deg = 0.0
         self.tip_off_deg_s = np.zeros(3, dtype=float)
-        cam_p_off, cam_y_off = 0.0, 0.0
+        pc_nom_cfg = self.rand_cfg.get("perception_and_contact", {})
+        cam_p_nom = float(pc_nom_cfg.get("camera_pitch_offset_deg", {}).get("value", 0.0))
+        cam_y_nom = float(pc_nom_cfg.get("camera_yaw_offset_deg", {}).get("value", 0.0))
+        cam_p_off, cam_y_off = cam_p_nom, cam_y_nom
         vis_jitter, vis_drop = 0.0, 0.0
 
         if self.domain_randomization:
@@ -505,8 +514,8 @@ class DartGlideEnv(gym.Env):
                 ], dtype=float)
             pc = dom.get("perception_and_contact", {})
             if pc.get("randomization_enabled"):
-                cam_p_off = float(pc["camera_pitch_offset_deg"]) * self.curriculum_level
-                cam_y_off = float(pc["camera_yaw_offset_deg"]) * self.curriculum_level
+                cam_p_off = cam_p_nom + (float(pc["camera_pitch_offset_deg"]) - cam_p_nom) * self.curriculum_level
+                cam_y_off = cam_y_nom + (float(pc["camera_yaw_offset_deg"]) - cam_y_nom) * self.curriculum_level
                 vis_jitter = float(pc["vision_pixel_jitter_px"]) * self.curriculum_level
                 vis_drop = float(pc["vision_dropout_prob"]) * self.curriculum_level
                 if self.plate_geom_id >= 0:

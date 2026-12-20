@@ -122,12 +122,13 @@ class TorchRunningMeanStd:
 class GpuAsymmetricActorCritic(nn.Module):
     """Exact weight-for-weight GPU mirror of train_rl.AsymmetricActorCriticPolicy."""
 
-    def __init__(self, actor_dim: int = 66, critic_dim: int = 78, action_dim: int = 4):
+    def __init__(self, actor_dim: int = 66, critic_dim: int = 78, action_dim: int = 4, actor_hidden: int = 128):
         super().__init__()
+        self.actor_hidden = int(actor_hidden)
         self.policy_net = nn.Sequential(
-            nn.Linear(actor_dim, 128),
+            nn.Linear(actor_dim, self.actor_hidden),
             nn.Tanh(),
-            nn.Linear(128, 128),
+            nn.Linear(self.actor_hidden, self.actor_hidden),
             nn.Tanh(),
         )
         self.value_net_mlp = nn.Sequential(
@@ -136,7 +137,7 @@ class GpuAsymmetricActorCritic(nn.Module):
             nn.Linear(256, 256),
             nn.Tanh(),
         )
-        self.action_net = nn.Linear(128, action_dim)
+        self.action_net = nn.Linear(self.actor_hidden, action_dim)
         self.value_head = nn.Linear(256, 1)
         self.log_std = nn.Parameter(torch.zeros(action_dim))
 

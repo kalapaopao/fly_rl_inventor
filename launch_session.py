@@ -40,12 +40,30 @@ class LaunchSession:
             self.target_pos=np.array([0.,25.,1.124],dtype=float)
         self.reset()
 
+    def _fin_neutral_rad(self):
+        """Return 4-fin neutral command (rad), matching RL training frame when an RL controller is active."""
+        if self.controller is not None and getattr(self.controller, 'trained_fin_neutral_mode', None) == 'cad_zero':
+            tr = [0.0, 0.0, 0.0, 0.0]
+            dr = (self.template or {}).get('domain_randomization')
+            if dr and dr.get('aero_uncertainty', {}).get('randomization_enabled'):
+                tr = list(dr['aero_uncertainty'].get('fin_trim_offsets_deg', [0.0, 0.0, 0.0, 0.0]))
+            return np.radians(tr)
+        if self.flight_config:
+            return np.radians(self.flight_config.get('resolved_fin_neutral_deg', [0., 0., 0., 0.]))
+        return np.zeros(4, dtype=float)
+
     def reset(self):
         if self.active:self.finish('reset','reset requested')
         mujoco.mj_resetData(self.m,self.d)
         if self.flight_config:
-            from flight_aerodynamics import initialize_fins
+            from flight_aerodynamics import initialize_fins, FINS
             initialize_fins(self.m,self.d,self.flight_config)
+            if self.controller is not None and getattr(self.controller, 'trained_fin_neutral_mode', None) == 'cad_zero':
+                n_rad = self._fin_neutral_rad()
+                fin_q = [int(self.m.jnt_qposadr[self.m.joint(name + '_joint').id]) for name in FINS]
+                fin_a = [self.m.actuator(name + '_joint_position').id for name in FINS]
+                self.d.qpos[fin_q] = n_rad
+                self.d.ctrl[fin_a] = n_rad
         if self.rail is not None:
             self.rail.dock(self.d)
         if self.environment:self.environment.apply(self.m,0.)
@@ -76,14 +94,26 @@ class LaunchSession:
             if self.flight_config:
                 from flight_aerodynamics import FINS,fin_commands
                 self.fin_actuators=[self.m.actuator(name+'_joint_position').id for name in FINS]
-                self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
+                if self.controller is not None and getattr(self.controller, 'trained_fin_neutral_mode', None) == 'cad_zero':
+                    n_rad = self._fin_neutral_rad()
+                    fin_q = [int(self.m.jnt_qposadr[self.m.joint(name + '_joint').id]) for name in FINS]
+                    self.d.qpos[fin_q] = n_rad
+                    self.d.ctrl[self.fin_actuators] = n_rad
+                else:
+                    self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
         else:
             self.d.qvel[self.va:self.va+3]=self.speed*self.direction
             if self.flight_config:
                 from flight_aerodynamics import FINS,fin_commands
                 self.d.qvel[self.va+3:self.va+6]=np.radians(self.flight_config['initial_angular_velocity_body_deg_s'])
                 self.fin_actuators=[self.m.actuator(name+'_joint_position').id for name in FINS]
-                self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
+                if self.controller is not None and getattr(self.controller, 'trained_fin_neutral_mode', None) == 'cad_zero':
+                    n_rad = self._fin_neutral_rad()
+                    fin_q = [int(self.m.jnt_qposadr[self.m.joint(name + '_joint').id]) for name in FINS]
+                    self.d.qpos[fin_q] = n_rad
+                    self.d.ctrl[self.fin_actuators] = n_rad
+                else:
+                    self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
         mujoco.mj_forward(self.m,self.d)
         self.sampler=ImuSampler(self.m,self.imu)
         if self.camera:self.camera.reset()
@@ -147,8 +177,11 @@ class LaunchSession:
         if self.environment:self.environment.apply(self.m,self.d.time)
         if self.rail is not None and self.rail.on_rail:
             if self.flight_config:
-                from flight_aerodynamics import fin_commands
-                self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
+                if self.controller is not None and getattr(self.controller, 'trained_fin_neutral_mode', None) == 'cad_zero':
+                    self.d.ctrl[self.fin_actuators]=self._fin_neutral_rad()
+                else:
+                    from flight_aerodynamics import fin_commands
+                    self.d.ctrl[self.fin_actuators]=fin_commands(self.flight_config,0.)
             released=self.rail.step_on_rail(self.d,self.m.opt.timestep)
             self.d.time=float(self.d.time)+float(self.m.opt.timestep)
             if released:
@@ -163,6 +196,10 @@ class LaunchSession:
                 self.max_altitude_m=float(self.d.xpos[self.body][2])
             mujoco.mj_forward(self.m,self.d)
             self.observe()
+            # Step onboard IMU + RL policy during on-rail launch so obs_history & launch memory match Warp GPU training
+            if self.controller is not None and getattr(self.controller, 'step_on_rail', False) and self.flight_config:
+                row_rail=self.sampler.sample(self.d)
+                self.controller.step(self.m,self.d,self.d.time,self.m.opt.timestep,imu_row=row_rail,on_rail_override=not released)
             if released:
                 self.start_position=self.last_position.copy()
                 self.horiz_dist_m=0.
@@ -194,8 +231,11 @@ class LaunchSession:
                                 body_position_m=self.last_position.tolist(),velocity_world_m_s=self.d.qvel[self.va:self.va+3].tolist())
         row=self.sampler.sample(self.d)
         if self.controller is not None and self.flight_config:
-            defl_rad=self.controller.step(self.m,self.d,self.d.time,self.m.opt.timestep,imu_row=row)
-            neutral_rad=np.radians(self.flight_config.get('resolved_fin_neutral_deg',[0.,0.,0.,0.]))
+            if getattr(self.controller, 'step_on_rail', False):
+                defl_rad=self.controller.step(self.m,self.d,self.d.time,self.m.opt.timestep,imu_row=row,on_rail_override=False)
+            else:
+                defl_rad=self.controller.step(self.m,self.d,self.d.time,self.m.opt.timestep,imu_row=row)
+            neutral_rad=self._fin_neutral_rad()
             self.d.ctrl[self.fin_actuators]=neutral_rad+defl_rad
         if row:
             row.update(snapshot(self.m,self.d));row['contacts']=int(self.d.ncon)
