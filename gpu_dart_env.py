@@ -157,16 +157,18 @@ def _ship_quat_batch_t(yaw_deg: torch.Tensor, pitch_deg: torch.Tensor, roll_deg:
 
 
 def decoupled_action_to_fins_t(act: torch.Tensor) -> torch.Tensor:
-    """Exact PyTorch equivalent of dart_rl_env.decoupled_action_to_fins (anti-saturation)."""
+    """Exact PyTorch equivalent of dart_rl_env.decoupled_action_to_fins (v2 high-agility anti-saturation).
+    Allows pitch/yaw up to 0.75 per axis and pitch+yaw L1 norm <= 0.85 while reserving
+    0.18*roll damping headroom so lateral snap-turns never get starved."""
     a = act.clamp(-1.0, 1.0)
-    p = 0.65 * a[:, 0]
-    y = 0.65 * a[:, 1]
+    p = 0.75 * a[:, 0]
+    y = 0.75 * a[:, 1]
     py_l1 = p.abs() + y.abs()
-    sc = torch.where(py_l1 > 0.72, 0.72 / py_l1.clamp(min=1e-8), torch.ones_like(py_l1))
+    sc = torch.where(py_l1 > 0.85, 0.85 / py_l1.clamp(min=1e-8), torch.ones_like(py_l1))
     p = p * sc
     y = y * sc
-    r = 0.25 * a[:, 2]
-    w = 0.08 * a[:, 3]
+    r = 0.18 * a[:, 2]
+    w = 0.06 * a[:, 3]
     fins = torch.stack((
         p - y + r + w,
         -p - y + r - w,
@@ -249,6 +251,9 @@ def _extract_reference_physics(use_rail: bool = True, scene_bundle: dict | None 
     fin_jnt_axis = np.array([m.jnt_axis[j].copy() for j in fin_joint_ids], dtype=float)  # (4, 3)
     fin_jnt_axis /= np.linalg.norm(fin_jnt_axis, axis=1, keepdims=True)
     fin_qpos0 = np.array([float(m.qpos0[int(m.jnt_qposadr[j])]) for j in fin_joint_ids], dtype=float)
+    aero_res = bundle.get("base_aero_resolved", {})
+    fin_neutral_mode = str(aero_res.get("fin_neutral_mode", "flow_aligned"))
+    fin_neutral_base_rad = np.radians(aero_res.get("resolved_fin_neutral_deg", [0.0, 0.0, 0.0, 0.0])).astype(float)
     fin_act_kp = np.array([float(m.actuator_gainprm[a, 0]) for a in fin_act_ids], dtype=float)
     fin_act_kv = np.array([max(1e-6, -float(m.actuator_biasprm[a, 2]) + float(m.dof_damping[m.jnt_dofadr[j]])) for a, j in zip(fin_act_ids, fin_joint_ids)], dtype=float)
 
@@ -354,6 +359,8 @@ def _extract_reference_physics(use_rail: bool = True, scene_bundle: dict | None 
         fin_jnt_pos=fin_jnt_pos,
         fin_jnt_axis=fin_jnt_axis,
         fin_qpos0=fin_qpos0,
+        fin_neutral_base_rad=fin_neutral_base_rad,
+        fin_neutral_mode=fin_neutral_mode,
         fin_act_kp=fin_act_kp,
         fin_act_kv=fin_act_kv,
         ship_col_pts=ship_col_pts,
@@ -495,6 +502,8 @@ class GpuDartVecEnv:
         self.fin_jnt_pos = _t(ref["fin_jnt_pos"])              # (4, 3)
         self.fin_jnt_axis = _t(ref["fin_jnt_axis"])            # (4, 3)
         self.fin_qpos0 = _t(ref["fin_qpos0"])                  # (4,)
+        self.fin_neutral_base_rad = _t(ref["fin_neutral_base_rad"])  # (4,) flow_aligned zero-lift neutral
+        self.fin_neutral_mode = str(ref.get("fin_neutral_mode", "flow_aligned"))
         self.fin_act_kp = _t(ref["fin_act_kp"])                # (4,)
         self.fin_act_kv = _t(ref["fin_act_kv"])                # (4,)
         self.dt_ms = max(1, int(round(self.dt * 1000.0)))
@@ -674,7 +683,7 @@ class GpuDartVecEnv:
         self.aero_cd_scale = torch.ones(B, device=dev, dtype=dt)
         self.aero_stall_off = torch.zeros(B, device=dev, dtype=dt)
         self.aero_cp_off = torch.zeros(B, device=dev, dtype=dt)
-        self.fin_neutral_rad = torch.zeros((B, 4), device=dev, dtype=dt)
+        self.fin_neutral_rad = self.fin_neutral_base_rad.unsqueeze(0).repeat(B, 1)
 
         # 330 Hz Digital Servo Bank + Downlink UART delay ring buffer (32 ms)
         self.servo_lim_deg = torch.full((B,), 30.0, device=dev, dtype=dt)
@@ -684,7 +693,7 @@ class GpuDartVecEnv:
         self.servo_latched_deg = torch.zeros((B, 4), device=dev, dtype=dt)
         self.servo_rl_deg = torch.zeros((B, 4), device=dev, dtype=dt)
         self.servo_actual_deg = torch.zeros((B, 4), device=dev, dtype=dt)
-        self.fin_q_rad = self.fin_qpos0.unsqueeze(0).repeat(B, 1)
+        self.fin_q_rad = self.fin_neutral_base_rad.unsqueeze(0).repeat(B, 1)
         self.servo_next_pwm_t = torch.zeros(B, device=dev, dtype=dt)
         self.imu_next_t = torch.zeros(B, device=dev, dtype=dt)
 
@@ -1331,13 +1340,13 @@ class GpuDartVecEnv:
             self.aero_cp_off[env_ids] = cur * self._u(n, *ae["cp_offset_chord"]["range"])
             trim_h = self._u(n, *ae["fin_trim_half_range_deg"]["range"])
             trim_deg = cur * (2.0 * torch.rand((n, 4), device=dev, dtype=dt, generator=self.gen) - 1.0) * trim_h[:, None]
-            self.fin_neutral_rad[env_ids] = trim_deg * (math.pi / 180.0)
+            self.fin_neutral_rad[env_ids] = self.fin_neutral_base_rad.unsqueeze(0) + trim_deg * (math.pi / 180.0)
         else:
             self.aero_cl_scale[env_ids] = 1.0
             self.aero_cd_scale[env_ids] = 1.0
             self.aero_stall_off[env_ids] = 0.0
             self.aero_cp_off[env_ids] = 0.0
-            self.fin_neutral_rad[env_ids] = 0.0
+            self.fin_neutral_rad[env_ids] = self.fin_neutral_base_rad.unsqueeze(0)
 
         if self.backend == "warp":
             if not (dr and ae.get("randomization_enabled",False)):
@@ -1345,7 +1354,9 @@ class GpuDartVecEnv:
                 self.aero_cd_scale[env_ids] = float(ae["drag_scale"]["value"])
                 self.aero_stall_off[env_ids] = float(ae["stall_angle_offset_deg"]["value"])
                 self.aero_cp_off[env_ids] = float(ae["cp_offset_chord"]["value"])
-            self.fin_neutral_rad[env_ids] += self.fin_qpos0
+            # fin_neutral_base_rad (resolved_fin_neutral_deg) is already absolute hinge angle matching launch_session.py
+            if self.fin_neutral_mode != "flow_aligned":
+                self.fin_neutral_rad[env_ids] += self.fin_qpos0
             twist = torch.zeros((n, 4), device=dev, dtype=dt)
             if dr and ae.get("randomization_enabled", False):
                 half = self._u(n, *ae["fixed_wing_twist_half_range_deg"]["range"])
@@ -2405,13 +2416,17 @@ class GpuDartVecEnv:
         near_w = 1.0 + 1.5 * torch.exp(-dist_end / 5.0)
         r_align = torch.where(
             is_asc,
-            0.50 * torch.exp(-d_lat / 0.25),
-            near_w * (0.55 * torch.exp(-d_perp / 0.30) + 1.15 * torch.exp(-d_lat / 0.12)),
+            0.65 * torch.exp(-d_lat / 0.35) + 0.35 * torch.exp(-d_lat / 0.15),
+            near_w * (
+                0.55 * torch.exp(-d_perp / 0.30)
+                + 0.75 * torch.exp(-d_lat / 0.55)
+                + 1.35 * torch.exp(-d_lat / 0.14)
+            ),
         )
         # Sim2Real terminal vision reward (DESCENT ONLY, bounded weight 0.35/step so the policy
         # can NEVER farm vision points by nosing down early during ascent and crashing short):
-        # With -3 deg downward camera tilt, dead-center plate trajectories sit around vis_dy ~ [-0.45, +0.25].
-        dy_err = (self.vis_dy + 0.10).abs().sub(0.35).clamp(min=0.0)
+        # With -5 deg downward camera tilt, dead-center plate trajectories sit around vis_dy ~ [-0.38, +0.38].
+        dy_err = self.vis_dy.abs().sub(0.38).clamp(min=0.0)
         r_vis = torch.where(
             vis_ok & (~is_asc),
             0.35
@@ -2422,18 +2437,18 @@ class GpuDartVecEnv:
 
         w_roll = self.last_gyro[:, 2].abs()
         w_norm = self.last_gyro.norm(dim=-1)
-        bank_pen = -0.14 * (self.last_g_body[:, 0] ** 2)
+        bank_pen = -0.10 * (self.last_g_body[:, 0] ** 2)
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
         r_stab = torch.where(
             is_asc,
-            -0.110 * w_roll - 0.035 * (w_roll * w_roll).clamp(max=25.0) - 0.025 * w_norm + bank_pen + stall_pen,
-            -0.110 * w_roll - 0.035 * (w_roll * w_roll).clamp(max=25.0) - 0.015 * w_norm + bank_pen + stall_pen,
+            -0.095 * w_roll - 0.025 * (w_roll * w_roll).clamp(max=25.0) - 0.018 * w_norm + bank_pen + stall_pen,
+            -0.095 * w_roll - 0.025 * (w_roll * w_roll).clamp(max=25.0) - 0.006 * w_norm + bank_pen + stall_pen,
         )
         r_smooth = torch.where(
             is_asc,
-            -0.060 * da2 - 0.080 * a2,
-            -0.035 * da2 - 0.025 * a2,
+            -0.045 * da2 - 0.045 * a2,
+            -0.022 * da2 - 0.008 * a2,
         )
 
         # Terminal rewards: strict hierarchy Plate (800~1240) >> Base (100~260) >> Ground/Miss (-40~-190)

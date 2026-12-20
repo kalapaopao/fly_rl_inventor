@@ -279,6 +279,8 @@ def main():
                     actor_dim=env.actor_dim,
                     critic_dim=env.critic_dim,
                     cmd_accel_max=env.cmd_accel_max,
+                    fin_neutral_mode=env.fin_neutral_mode,
+                    mixer_version=2,
                     num_timesteps=num_timesteps,
                     mean_reward=mr,
                     ax_err_ms2=maxe,

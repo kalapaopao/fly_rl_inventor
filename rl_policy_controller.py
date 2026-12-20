@@ -48,6 +48,7 @@ class RlPolicyFlightLoop:
         self.is_hierarchical = False
         self.step_on_rail = True
         self.trained_fin_neutral_mode = "cad_zero"
+        self.mixer_version = 1
         hier_path = self.model_dir / f"{self.tag}_outer_loop.pt"
         model_path = self.model_dir / f"{self.tag}_model.zip"
         norm_path = self.model_dir / f"{self.tag}_vecnorm.pkl"
@@ -67,6 +68,7 @@ class RlPolicyFlightLoop:
             self.obs_history: deque = deque(maxlen=self.obs_stack)
             self._outer_feature_version = int(outer_ckpt.get("outer_feature_version", 1))
             self.trained_fin_neutral_mode = str(outer_ckpt.get("fin_neutral_mode", "cad_zero"))
+            self.mixer_version = int(outer_ckpt.get("mixer_version", 1))
             outer_hid = int(outer_ckpt.get("outer_hidden_dim", 128))
             self._outer_net = torch.nn.Sequential(
                 torch.nn.Linear(int(outer_ckpt["actor_dim"]), outer_hid),
@@ -437,7 +439,7 @@ class RlPolicyFlightLoop:
         # 4. Deliver arrived downlink commands to 330 Hz servos
         while self.action_queue and self.action_queue[0][0] <= t_cur + 1e-12:
             _, cmd_act = self.action_queue.popleft()
-            fin_norm = decoupled_action_to_fins(cmd_act) if self.use_decoupled_x_basis else cmd_act
+            fin_norm = decoupled_action_to_fins(cmd_act, mixer_version=self.mixer_version) if self.use_decoupled_x_basis else cmd_act
             self._last_target_deg = fin_norm * self.servos.limit_deg
             self.servos.set_command_deg(self._last_target_deg)
 

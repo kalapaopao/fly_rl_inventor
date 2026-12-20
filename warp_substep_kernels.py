@@ -66,13 +66,13 @@ def _servo_1ms_kernel(
             for k in range(4):
                 servo_cmd_deg[b, k] = 0.0
         else:
-            p = 0.65 * wp.clamp(cmd_ring_act[b, slot, 0], -1.0, 1.0)
-            y = 0.65 * wp.clamp(cmd_ring_act[b, slot, 1], -1.0, 1.0)
-            r = 0.25 * wp.clamp(cmd_ring_act[b, slot, 2], -1.0, 1.0)
-            w = 0.08 * wp.clamp(cmd_ring_act[b, slot, 3], -1.0, 1.0)
+            p = 0.75 * wp.clamp(cmd_ring_act[b, slot, 0], -1.0, 1.0)
+            y = 0.75 * wp.clamp(cmd_ring_act[b, slot, 1], -1.0, 1.0)
+            r = 0.18 * wp.clamp(cmd_ring_act[b, slot, 2], -1.0, 1.0)
+            w = 0.06 * wp.clamp(cmd_ring_act[b, slot, 3], -1.0, 1.0)
             py_sum = wp.abs(p) + wp.abs(y)
-            if py_sum > 0.72:
-                sc = 0.72 / py_sum
+            if py_sum > 0.85:
+                sc = 0.85 / py_sum
                 p = p * sc
                 y = y * sc
             f0 = wp.clamp(p - y + r + w, -1.0, 1.0) * lim

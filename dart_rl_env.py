@@ -211,21 +211,27 @@ class FastPinholeVision:
         return out
 
 
-def decoupled_action_to_fins(act: np.ndarray) -> np.ndarray:
+def decoupled_action_to_fins(act: np.ndarray, mixer_version: int = 2) -> np.ndarray:
     """Anti-saturation orthogonal 4x4 X-tail basis mapping [pitch, yaw, roll, warp] in [-1, 1]^4
     to 4 independent tail fin normalized commands in [-1, 1]^4.
-    Guarantees pitch+yaw L1 norm <= 0.72 so the 0.25*roll stabilizer ALWAYS has
-    unclipped headroom (preventing descent roll kicks when steering hard!)."""
+    v2 (default): pitch/yaw <= 0.75 per axis, L1 <= 0.85, roll=0.18, warp=0.06 (higher lateral agility).
+    v1 (legacy):  pitch/yaw <= 0.65 per axis, L1 <= 0.72, roll=0.25, warp=0.08."""
     a = np.clip(np.asarray(act, dtype=float).reshape(4), -1.0, 1.0)
-    p = 0.65 * float(a[0])
-    y = 0.65 * float(a[1])
+    if int(mixer_version) <= 1:
+        p = 0.65 * float(a[0])
+        y = 0.65 * float(a[1])
+        l1_lim, r_gain, w_gain = 0.72, 0.25, 0.08
+    else:
+        p = 0.75 * float(a[0])
+        y = 0.75 * float(a[1])
+        l1_lim, r_gain, w_gain = 0.85, 0.18, 0.06
     py_l1 = abs(p) + abs(y)
-    if py_l1 > 0.72:
-        sc = 0.72 / py_l1
+    if py_l1 > l1_lim:
+        sc = l1_lim / py_l1
         p *= sc
         y *= sc
-    r = 0.25 * float(a[2])
-    w = 0.08 * float(a[3])
+    r = r_gain * float(a[2])
+    w = w_gain * float(a[3])
     fins = np.array([
         p - y + r + w,
        -p - y + r - w,
@@ -405,7 +411,10 @@ class DartGlideEnv(gym.Env):
         self.last_vis = dict(detected=0.0, dx=0.0, dy=0.0, vdx=0.0, vdy=0.0, r_norm=0.0, age_norm=1.0)
         self.prev_dist_to_target = 25.0
         self.min_dist_to_target = 25.0
-        self.fin_neutral_rad = np.zeros(4, dtype=float)
+        self.fin_neutral_mode = str(self.base_aero_resolved.get("fin_neutral_mode", "flow_aligned"))
+        self.fin_neutral_base_rad = np.radians(self.base_aero_resolved.get("resolved_fin_neutral_deg", [0.0, 0.0, 0.0, 0.0])).astype(float)
+        self.fin_qpos_adrs = [int(self.m.jnt_qposadr[self.m.joint(name + "_joint").id]) for name in FINS]
+        self.fin_neutral_rad = self.fin_neutral_base_rad.copy()
         self.tip_off_deg_s = np.zeros(3, dtype=float)
         self.cmd_delay_s = 0.005
         self.cmd_jitter_s = 0.0
@@ -522,7 +531,7 @@ class DartGlideEnv(gym.Env):
                     self.m.geom_friction[self.plate_geom_id, 0] = self._lerp_scale(1.0, float(pc["landing_plate_friction"]))
             ae = dom.get("aero_uncertainty", {})
             if ae.get("randomization_enabled"):
-                self.fin_neutral_rad = np.radians(self.curriculum_level * np.asarray(ae["fin_trim_offsets_deg"], dtype=float))
+                self.fin_neutral_rad = self.fin_neutral_base_rad + np.radians(self.curriculum_level * np.asarray(ae["fin_trim_offsets_deg"], dtype=float))
                 # Also apply in-memory aerodynamic uncertainty directly onto the compiled panel_strip solver
                 from flight_aerodynamics import _get_solver
                 solver = _get_solver(self.m)
@@ -541,7 +550,7 @@ class DartGlideEnv(gym.Env):
                         solver.cfg[k_surf]["stall_angle_deg"] = float(np.clip(float(base_ps[k_surf]["stall_angle_deg"]) + st_off, 8.0, 35.0))
                         solver.cfg[k_surf]["cp_attached_fraction"] = float(np.clip(float(base_ps[k_surf]["cp_attached_fraction"]) + cp_off, 0.10, 0.45))
             else:
-                self.fin_neutral_rad = np.zeros(4, dtype=float)
+                self.fin_neutral_rad = self.fin_neutral_base_rad.copy()
 
         # 4. Weather / wind — scale smoothly with curriculum_level (no 0% -> 100% wind cliff!)
         w_cfg = env_settings(config=self.rand_cfg["weather"])
@@ -604,6 +613,7 @@ class DartGlideEnv(gym.Env):
             self.d.qvel[self.dof_adr : self.dof_adr + 3] = speed * direction
             self.d.qvel[self.dof_adr + 3 : self.dof_adr + 6] = np.radians(self.tip_off_deg_s)
 
+        self.d.qpos[self.fin_qpos_adrs] = self.fin_neutral_rad
         self.d.ctrl[self.fin_actuators] = self.fin_neutral_rad
         mujoco.mj_forward(self.m, self.d)
 
@@ -781,19 +791,23 @@ class DartGlideEnv(gym.Env):
         d_perp = float(step_info.get("d_perp_m", 5.0))
         d_lat = float(step_info.get("d_lat_m", 5.0))
         if is_ascent_blind:
-            # Keep horizontal flight path straight without fighting the upward ballistic arc
-            r_align = 0.50 * math.exp(-d_lat / 0.25)
+            # Multi-scale lateral alignment so early -5 deg vision locks can pull laterally before apogee
+            r_align = 0.65 * math.exp(-d_lat / 0.35) + 0.35 * math.exp(-d_lat / 0.15)
         else:
-            # Near-range weighted lateral + 3D velocity-vector alignment onto top landing plate
+            # Near-range weighted multi-scale lateral (broad 0.55m + sharp 0.14m) + 3D velocity-vector alignment
             dist_now = float(step_info.get("dist_to_target", 10.0))
             near_w = 1.0 + 1.5 * math.exp(-dist_now / 5.0)
-            r_align = near_w * (0.55 * math.exp(-d_perp / 0.30) + 1.15 * math.exp(-d_lat / 0.12))
+            r_align = near_w * (
+                0.55 * math.exp(-d_perp / 0.30)
+                + 0.75 * math.exp(-d_lat / 0.55)
+                + 1.35 * math.exp(-d_lat / 0.14)
+            )
 
-        # 3. Sim2Real terminal vision reward (DESCENT ONLY, bounded weight 0.35/step)
+        # 3. Sim2Real terminal vision reward (DESCENT ONLY, bounded weight 0.35/step, -5 deg tilt band)
         if step_info["vision_detected"] and (not is_ascent_blind):
             vdx = float(step_info.get("vis_vdx", 0.0))
             vdy = float(step_info.get("vis_vdy", 0.0))
-            dy_err = max(0.0, abs(float(step_info["vis_dy"]) + 0.55) - 0.28)
+            dy_err = max(0.0, abs(float(step_info["vis_dy"])) - 0.38)
             r_vis = (
                 0.35
                 * math.exp(-10.0 * (float(step_info["vis_dx"]) ** 2) - 8.0 * (dy_err * dy_err))
@@ -802,18 +816,18 @@ class DartGlideEnv(gym.Env):
         else:
             r_vis = 0.0
 
-        # 4. Stronger roll-rate braking + upright bank penalty in BOTH ascent & descent + high-AoA stall penalty
+        # 4. Roll-rate braking + upright bank penalty + relaxed descent maneuver penalties for agile lateral turns
         aoa_deg = abs(float(step_info.get("aoa_deg", 0.0)))
         stall_pen = -0.04 * max(0.0, aoa_deg - 14.0) / 10.0
         w_roll = abs(float(step_info["roll_rate_rad_s"]))
         w_norm = float(step_info["gyro_norm_rad_s"])
-        bank_pen = -0.14 * (float(step_info.get("g_body_x", 0.0)) ** 2)
+        bank_pen = -0.10 * (float(step_info.get("g_body_x", 0.0)) ** 2)
         if is_ascent_blind:
-            r_stab = -0.110 * w_roll - 0.035 * min(w_roll * w_roll, 25.0) - 0.025 * w_norm + bank_pen + stall_pen
-            r_smooth = -0.060 * float(step_info["action_delta_sq"]) - 0.080 * float(step_info["action_norm_sq"])
+            r_stab = -0.095 * w_roll - 0.025 * min(w_roll * w_roll, 25.0) - 0.018 * w_norm + bank_pen + stall_pen
+            r_smooth = -0.045 * float(step_info["action_delta_sq"]) - 0.045 * float(step_info["action_norm_sq"])
         else:
-            r_stab = -0.110 * w_roll - 0.035 * min(w_roll * w_roll, 25.0) - 0.015 * w_norm + bank_pen + stall_pen
-            r_smooth = -0.035 * float(step_info["action_delta_sq"]) - 0.025 * float(step_info["action_norm_sq"])
+            r_stab = -0.095 * w_roll - 0.025 * min(w_roll * w_roll, 25.0) - 0.006 * w_norm + bank_pen + stall_pen
+            r_smooth = -0.022 * float(step_info["action_delta_sq"]) - 0.008 * float(step_info["action_norm_sq"])
 
         # 6. Terminal rewards: only the top plate is a jackpot; red base boxes are a
         # small consolation; the green lower base and all misses are negative.

@@ -247,9 +247,9 @@
     "roll_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]}
   },
   "perception_and_contact": {
-    "guide": "机头相机固定向下倾斜3度并叠加安装微偏(±0.5度)、绿灯视觉检测像素抖动/随机漏检，以及顶部27.5度停机板接触摩擦随机化。",
+    "guide": "机头相机固定向下倾斜5度并叠加安装微偏(±0.5度)、绿灯视觉检测像素抖动/随机漏检，以及顶部27.5度停机板接触摩擦随机化。",
     "randomization_enabled": true,
-    "camera_pitch_offset_deg": {"value": -3.0, "range": [-3.5, -2.5]},
+    "camera_pitch_offset_deg": {"value": -5.0, "range": [-5.5, -4.5]},
     "camera_yaw_offset_deg": {"value": 0.0, "range": [-0.5, 0.5]},
     "vision_pixel_jitter_px": {"value": 0.0, "range": [0.0, 2.0]},
     "vision_dropout_prob": {"value": 0.0, "range": [0.0, 0.05]},

@@ -418,11 +418,11 @@ def run_once(argv=None):
                 vis_ok=bool(tel.get('vision_detected',False))
                 is_asc=float(vel[2])>0.0
                 near_w=1.0+1.5*np.exp(-dist/5.0)
-                r_align=(0.50*np.exp(-d_lat/0.25)) if is_asc else (near_w*(0.55*np.exp(-d_perp/0.30)+1.15*np.exp(-d_lat/0.12)))
+                r_align=(0.65*np.exp(-d_lat/0.35)+0.35*np.exp(-d_lat/0.15)) if is_asc else (near_w*(0.55*np.exp(-d_perp/0.30)+0.75*np.exp(-d_lat/0.55)+1.35*np.exp(-d_lat/0.14)))
                 if vis_ok and (not is_asc) and isinstance(lv,dict):
                     _dx=float(lv.get('dx',0.0));_dy=float(lv.get('dy',0.0))
                     _vdx=float(lv.get('vdx',0.0));_vdy=float(lv.get('vdy',0.0))
-                    _dy_err=max(0.0,abs(_dy+0.55)-0.28)
+                    _dy_err=max(0.0,abs(_dy)-0.38)
                     r_vis=0.35*np.exp(-10.0*(_dx*_dx)-8.0*(_dy_err*_dy_err))*np.exp(-1.5*(_vdx*_vdx)-0.5*(_vdy*_vdy))
                 else:
                     r_vis=0.0
@@ -432,15 +432,15 @@ def run_once(argv=None):
                 g_vec=d.sensor('icm42688_gyro_truth').data
                 w_roll=abs(float(g_vec[2]));w_norm=float(np.linalg.norm(g_vec))
                 gb_x=float((R_b.T@np.array([0.,0.,-1.]))[0])
-                bank_p=-0.14*(gb_x*gb_x)
+                bank_p=-0.10*(gb_x*gb_x)
                 act_now=np.asarray(getattr(controller,'prev_action',np.zeros(4)),dtype=float) if controller is not None else np.zeros(4)
                 da2=float(np.sum((act_now-rew_state['prev_act'])**2));a2=float(np.sum(act_now**2))
                 if is_asc:
-                    r_stab=-0.110*w_roll-0.035*min(w_roll*w_roll,25.0)-0.025*w_norm+bank_p+stall_p
-                    r_smooth=-0.060*da2-0.080*a2
+                    r_stab=-0.095*w_roll-0.025*min(w_roll*w_roll,25.0)-0.018*w_norm+bank_p+stall_p
+                    r_smooth=-0.045*da2-0.045*a2
                 else:
-                    r_stab=-0.110*w_roll-0.035*min(w_roll*w_roll,25.0)-0.015*w_norm+bank_p+stall_p
-                    r_smooth=-0.035*da2-0.025*a2
+                    r_stab=-0.095*w_roll-0.025*min(w_roll*w_roll,25.0)-0.006*w_norm+bank_p+stall_p
+                    r_smooth=-0.022*da2-0.008*a2
                 rew_state['prog']+=float(r_prog);rew_state['align']+=float(r_align);rew_state['vis']+=float(r_vis)
                 rew_state['stab']+=float(r_stab);rew_state['smooth']+=float(r_smooth)
                 rew_state['prev_d']=dist;rew_state['prev_act']=act_now.copy()

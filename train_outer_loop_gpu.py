@@ -175,6 +175,8 @@ def _save_outer_checkpoint(
         critic_dim=int(critic_dim),
         outer_feature_version=int(feature_version),
         outer_hidden_dim=int(actor_hidden),
+        fin_neutral_mode=str(state.get("fin_neutral_mode", "flow_aligned")),
+        mixer_version=int(state.get("mixer_version", 2)),
         curriculum=float(state.get("curriculum_level", 0.0)),
         num_timesteps=int(num_timesteps),
     )
@@ -291,6 +293,8 @@ def main():
             action_space="hierarchical_2d_overload",
             outer_feature_version=int(feature_version),
             outer_hidden_dim=int(actor_hidden),
+            fin_neutral_mode="flow_aligned",
+            mixer_version=2,
             obs_stack=int(obs_stack),
             num_timesteps=0,
             best_eval_reward=-1e9,
