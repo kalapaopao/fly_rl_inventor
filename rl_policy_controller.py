@@ -189,18 +189,41 @@ class RlPolicyFlightLoop:
         if getattr(self, "is_hierarchical", False):
             self._inner_history.clear()
             self._v_launch_int = 0.0
+            self._t_air = 0.0
             self._drag_decel_ema = 0.0
             self._lam_dot_x = 0.0
             self._lam_dot_y = 0.0
+            self._vis_r_dot = 0.0
             self._vis_mem_dx = 0.0
             self._vis_mem_dy = 0.0
             self._vis_mem_r = 0.0
+            self._plate_mem_dx = 0.0
+            self._plate_mem_dy = 0.0
             self._vis_seen_ever = 0.0
+            self._prev_outer_cmd = np.zeros(2, dtype=np.float64)
             _cs = camera_settings()
-            self._cam_sx = 5.0 * (float(_cs["width"]) / (2.0 * float(_cs["sensor"]["fx"])))
-            self._cam_sy = 5.0 * (float(_cs["height"]) / (2.0 * float(_cs["sensor"]["fy"])))
+            _cw = float(_cs["width"]); _ch = float(_cs["height"])
+            _fx = float(_cs["sensor"]["fx"]); _fy = float(_cs["sensor"]["fy"])
+            self._cam_sx = 5.0 * (_cw / (2.0 * _fx))
+            self._cam_sy = 5.0 * (_ch / (2.0 * _fy))
+            self._cam_half_w_over_fx = 0.5 * _cw / _fx
+            self._cam_half_h_over_fy = 0.5 * _ch / _fy
+            self._cam_2fx_over_w = 2.0 * _fx / _cw
+            self._cam_2fy_over_h = 2.0 * _fy / _ch
+            self._cam_fx_r = _fx * float(self.vision.target_radius_m)
             self._gyro_sign_x = 1.0 if self.invert_180 else -1.0
             self._gyro_sign_y = -1.0 if self.invert_180 else 1.0
+            # Nominal camera rotation in body frame (100% onboard mounting angle, matches outer_loop_env.py)
+            _cp_r = np.radians(float(_pc_nom.get("camera_pitch_offset_deg", {}).get("value", -5.0)))
+            _cy_r = np.radians(float(_pc_nom.get("camera_yaw_offset_deg", {}).get("value", 0.0)))
+            _cp, _sp = float(np.cos(_cp_r)), float(np.sin(_cp_r))
+            _cy, _sy = float(np.cos(_cy_r)), float(np.sin(_cy_r))
+            _Rp = np.array([[1.0, 0.0, 0.0], [0.0, _cp, -_sp], [0.0, _sp, _cp]], dtype=np.float64)
+            _Ry = np.array([[_cy, 0.0, _sy], [0.0, 1.0, 0.0], [-_sy, 0.0, _cy]], dtype=np.float64)
+            _Rcb = _Ry @ _Rp
+            if self.invert_180:
+                _Rcb = np.diag([-1.0, -1.0, 1.0]) @ _Rcb
+            self._R_cam_nom_T = _Rcb.T.copy()
         self.frozen_on_impact = False
         self._next_ctrl_t = self.control_dt
         self._body_id = None
@@ -354,15 +377,18 @@ class RlPolicyFlightLoop:
             if self.is_hierarchical:
                 import torch
                 frame = self._build_obs(t_cur, on_rail)
-                if getattr(self, "_outer_feature_version", 1) >= 2:
+                fv = getattr(self, "_outer_feature_version", 1)
+                if fv >= 2:
                     # Mask absolute sim_time & update 100% onboard flight-memory features
                     frame = frame.copy()
                     frame[20] = 0.0
                     a_fwd = float(np.clip(-self.last_accel[2], 0.0, 600.0))
                     if on_rail:
                         self._v_launch_int += a_fwd * self.control_dt
+                        self._t_air = 0.0
                         self._drag_decel_ema = 0.0
                     else:
+                        self._t_air += self.control_dt
                         drag_n = float(np.clip(self.last_accel[2] / 5.0, -3.0, 5.0))
                         self._drag_decel_ema = 0.88 * self._drag_decel_ema + 0.12 * drag_n
                     v = self.last_vis
@@ -372,6 +398,24 @@ class RlPolicyFlightLoop:
                         raw_ly = float(np.clip(self._cam_sy * v["vdy"] + self._gyro_sign_y * self.last_gyro[0], -3.0, 3.0))
                         self._lam_dot_x = 0.55 * self._lam_dot_x + 0.45 * raw_lx
                         self._lam_dot_y = 0.55 * self._lam_dot_y + 0.45 * raw_ly
+                        if self._vis_mem_r > 0.005:
+                            raw_rdot = float(np.clip((float(v["r_norm"]) - self._vis_mem_r) / self.control_dt, -3.0, 3.0))
+                            self._vis_r_dot = 0.60 * self._vis_r_dot + 0.40 * raw_rdot
+                        else:
+                            self._vis_r_dot *= 0.85
+                        if fv >= 3:
+                            r_px = max(float(v["r_norm"]) * 120.0, 2.0)
+                            d_est = float(np.clip(self._cam_fx_r / r_px, 0.8, 30.0))
+                            rel_gx = float(v["dx"]) * self._cam_half_w_over_fx * d_est
+                            rel_gy = float(v["dy"]) * self._cam_half_h_over_fy * d_est
+                            rel_gz = -d_est
+                            up_cam = self._R_cam_nom_T @ (-self.last_g_body)
+                            rel_px = rel_gx + 0.0767 * float(up_cam[0])
+                            rel_py = rel_gy + 0.0767 * float(up_cam[1])
+                            rel_pz = rel_gz + 0.0767 * float(up_cam[2]) - 0.0977
+                            d_p = max(-rel_pz, 0.3)
+                            self._plate_mem_dx = float(np.clip((rel_px / d_p) * self._cam_2fx_over_w, -1.5, 1.5))
+                            self._plate_mem_dy = float(np.clip((rel_py / d_p) * self._cam_2fy_over_h, -1.5, 1.5))
                         self._vis_mem_dx = float(v["dx"])
                         self._vis_mem_dy = float(v["dy"])
                         self._vis_mem_r = float(v["r_norm"])
@@ -379,13 +423,29 @@ class RlPolicyFlightLoop:
                     else:
                         self._lam_dot_x *= 0.85
                         self._lam_dot_y *= 0.85
+                        self._vis_r_dot *= 0.85
                 if not self.obs_history:
                     for _ in range(self.obs_stack):
                         self.obs_history.append(frame.copy())
                 else:
                     self.obs_history.append(frame.copy())
                 raw_outer = np.concatenate(list(self.obs_history), axis=0).astype(np.float64)
-                if getattr(self, "_outer_feature_version", 1) >= 2:
+                if fv >= 3:
+                    extra = np.array([
+                        np.clip(self._t_air / 2.5, 0.0, 1.5),
+                        np.clip(self._drag_decel_ema, -3.0, 5.0),
+                        np.clip(self._lam_dot_x, -3.0, 3.0),
+                        np.clip(self._lam_dot_y, -3.0, 3.0),
+                        np.clip(self._vis_r_dot, -3.0, 3.0),
+                        np.clip(self._vis_mem_dx, -1.5, 1.5),
+                        np.clip(self._vis_mem_dy, -1.5, 1.5),
+                        np.clip(self._vis_mem_r, 0.0, 1.0),
+                        np.clip(self._plate_mem_dx, -1.5, 1.5),
+                        np.clip(self._plate_mem_dy, -1.5, 1.5),
+                        self._vis_seen_ever,
+                    ], dtype=np.float64)
+                    raw_outer = np.concatenate([raw_outer, extra], axis=0)
+                elif fv == 2:
                     extra = np.array([
                         np.clip((self._v_launch_int - 18.63) / 3.0, -3.0, 3.0),
                         np.clip(self._drag_decel_ema, -3.0, 5.0),
@@ -400,9 +460,14 @@ class RlPolicyFlightLoop:
                 norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
                 with torch.no_grad():
                     o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)
-                    outer_cmd = torch.clamp(self._outer_head(self._outer_net(o_t)), -1.0, 1.0).squeeze(0).numpy()
+                    raw_cmd = torch.clamp(self._outer_head(self._outer_net(o_t)), -1.0, 1.0).squeeze(0).numpy().astype(np.float64)
+                if fv >= 3:
+                    outer_cmd = np.clip(0.70 * raw_cmd + 0.30 * self._prev_outer_cmd, -1.0, 1.0)
+                else:
+                    outer_cmd = raw_cmd
                 if on_rail:
                     outer_cmd = np.zeros(2, dtype=np.float64)
+                self._prev_outer_cmd = outer_cmd.copy()
                 in_frame = np.array([
                     np.clip(self.last_gyro[0] / 5.0, -5.0, 5.0),
                     np.clip(self.last_gyro[1] / 5.0, -5.0, 5.0),

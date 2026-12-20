@@ -387,9 +387,10 @@ def run_once(argv=None):
                               or float(rew_state.get('min_plate_z', 0.0)) >= 0.87)
                 # Tier follows geom + red-zone/height, identical to
                 # dart_rl_env.py and gpu_dart_env.py.
+                over_plate_skim = (dm < 0.22 and float(rew_state.get('min_plate_z', 0.0)) >= 1.10)
                 if 'base_landing_plate' in surf:
                     r_term=800.0+r_prox
-                elif red_impact:
+                elif (surf and surf!='floor' and red_impact) or over_plate_skim:
                     r_term=20.0+r_close
                 elif surf and surf!='floor':
                     r_term=-5.0+r_close

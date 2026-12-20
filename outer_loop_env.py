@@ -27,8 +27,12 @@ import torch.nn as nn
 
 from gpu_dart_env import GpuDartVecEnv
 
-OUTER_EXTRA_DIM = 8
-OUTER_FEATURE_VERSION = 2
+OUTER_EXTRA_DIM_V2 = 8
+OUTER_EXTRA_DIM_V3 = 11
+OUTER_EXTRA_DIM = OUTER_EXTRA_DIM_V3
+OUTER_FEATURE_VERSION = 3
+PLATE_DZ_FROM_GREEN_M = 0.0767
+PLATE_DBACK_FROM_GREEN_M = 0.0977
 
 
 class FrozenInnerLoopController(nn.Module):
@@ -99,7 +103,12 @@ class OuterLoopGuidedEnv:
             obs_stack=outer_obs_stack,
         )
         self.num_envs = self.env.num_envs
-        self.extra_dim = OUTER_EXTRA_DIM if self.feature_version >= 2 else 0
+        if self.feature_version >= 3:
+            self.extra_dim = OUTER_EXTRA_DIM_V3
+        elif self.feature_version == 2:
+            self.extra_dim = OUTER_EXTRA_DIM_V2
+        else:
+            self.extra_dim = 0
         self.actor_dim = self.env.actor_dim + self.extra_dim
         self.critic_dim = self.env.critic_dim + self.extra_dim
         self.action_dim = 2
@@ -113,17 +122,40 @@ class OuterLoopGuidedEnv:
         # Camera pixel-rate -> rad/s conversion factors for strapdown inertial LOS rate
         self._cam_sx = float(5.0 * (self.env.cam_w / (2.0 * self.env.cam_fx)))
         self._cam_sy = float(5.0 * (self.env.cam_h / (2.0 * self.env.cam_fy)))
+        self._cam_half_w_over_fx = float(0.5 * self.env.cam_w / self.env.cam_fx)
+        self._cam_half_h_over_fy = float(0.5 * self.env.cam_h / self.env.cam_fy)
+        self._cam_2fx_over_w = float(2.0 * self.env.cam_fx / self.env.cam_w)
+        self._cam_2fy_over_h = float(2.0 * self.env.cam_fy / self.env.cam_h)
+        self._cam_fx_r = float(self.env.cam_fx * self.env.target_radius_m)
         self._gyro_sign_x = 1.0 if self.env.invert_180 else -1.0
         self._gyro_sign_y = -1.0 if self.env.invert_180 else 1.0
 
+        # Nominal camera rotation in body frame (100% onboard known mounting angle, NO privileged DR offset)
+        import math as _math
+        _pc = self.env.rand_cfg.get("perception_and_contact", {})
+        _cp_nom = float(_pc.get("camera_pitch_offset_deg", {}).get("value", -5.0)) * (_math.pi / 180.0)
+        _cy_nom = float(_pc.get("camera_yaw_offset_deg", {}).get("value", 0.0)) * (_math.pi / 180.0)
+        _cp, _sp = _math.cos(_cp_nom), _math.sin(_cp_nom)
+        _cy, _sy = _math.cos(_cy_nom), _math.sin(_cy_nom)
+        _Rp = torch.tensor([[1.0, 0.0, 0.0], [0.0, _cp, -_sp], [0.0, _sp, _cp]], device=self.device, dtype=torch.float32)
+        _Ry = torch.tensor([[_cy, 0.0, _sy], [0.0, 1.0, 0.0], [-_sy, 0.0, _cy]], device=self.device, dtype=torch.float32)
+        _Rcb = _Ry @ _Rp
+        if self.env.invert_180:
+            _Rcb = torch.diag(torch.tensor([-1.0, -1.0, 1.0], device=self.device, dtype=torch.float32)) @ _Rcb
+        self._R_cam_nom_T = _Rcb.T.contiguous()  # (3, 3)
+
         # Persistent 100% onboard flight-memory state buffers
         self.v_launch_int = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.t_air = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.drag_decel_ema = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.lam_dot_x = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.lam_dot_y = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.vis_r_dot = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.vis_mem_dx = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.vis_mem_dy = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.vis_mem_r = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.plate_mem_dx = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.plate_mem_dy = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.vis_seen_ever = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
     def set_curriculum(self, level: float):
@@ -131,21 +163,26 @@ class OuterLoopGuidedEnv:
 
     def _reset_onboard_memory(self, ids: torch.Tensor):
         self.v_launch_int[ids] = 0.0
+        self.t_air[ids] = 0.0
         self.drag_decel_ema[ids] = 0.0
         self.lam_dot_x[ids] = 0.0
         self.lam_dot_y[ids] = 0.0
+        self.vis_r_dot[ids] = 0.0
         self.vis_mem_dx[ids] = 0.0
         self.vis_mem_dy[ids] = 0.0
         self.vis_mem_r[ids] = 0.0
+        self.plate_mem_dx[ids] = 0.0
+        self.plate_mem_dy[ids] = 0.0
         self.vis_seen_ever[ids] = 0.0
 
     def _update_onboard_memory(self):
         e = self.env
         dt_c = float(e.control_dt)
         on_r = e.rail_on
-        # 1. On-rail IMU axial acceleration integral (nose = -Z_body -> forward accel = -last_accel[:, 2])
+        # 1. On-rail IMU axial acceleration integral (v2 compat) & post-release onboard air clock (v3)
         a_fwd = (-e.last_accel[:, 2]).clamp(min=0.0, max=600.0)
         self.v_launch_int = torch.where(on_r, self.v_launch_int + a_fwd * dt_c, self.v_launch_int)
+        self.t_air = torch.where(on_r, torch.zeros_like(self.t_air), self.t_air + dt_c)
         # 2. Free-flight axial aerodynamic drag deceleration EMA (senses C_d/m and headwind/tailwind)
         drag_norm = (e.last_accel[:, 2] / 5.0).clamp(-3.0, 5.0)
         self.drag_decel_ema = torch.where(
@@ -159,31 +196,69 @@ class OuterLoopGuidedEnv:
         raw_ly = (self._cam_sy * e.vis_vdy + self._gyro_sign_y * e.last_gyro[:, 0]).clamp(-3.0, 3.0)
         self.lam_dot_x = torch.where(det, 0.55 * self.lam_dot_x + 0.45 * raw_lx, 0.85 * self.lam_dot_x)
         self.lam_dot_y = torch.where(det, 0.55 * self.lam_dot_y + 0.45 * raw_ly, 0.85 * self.lam_dot_y)
-        # 4. Persistent green-beacon memory across the full flight
+        # 4. Apparent green-beacon radius growth rate EMA (closing speed / wind / mass cue)
+        has_prev_r = det & (self.vis_mem_r > 0.005)
+        raw_rdot = ((e.vis_r_norm - self.vis_mem_r) / dt_c).clamp(-3.0, 3.0)
+        self.vis_r_dot = torch.where(has_prev_r, 0.60 * self.vis_r_dot + 0.40 * raw_rdot, 0.85 * self.vis_r_dot)
+        # 5. Onboard pinhole projection of top landing plate center (+7.67cm up, +9.77cm behind green LED)
+        if self.feature_version >= 3:
+            r_px = (e.vis_r_norm * 120.0).clamp(min=2.0)
+            d_est = (self._cam_fx_r / r_px).clamp(0.8, 30.0)
+            rel_gx = e.vis_dx * self._cam_half_w_over_fx * d_est
+            rel_gy = e.vis_dy * self._cam_half_h_over_fy * d_est
+            rel_gz = -d_est
+            up_cam = torch.matmul(-e.last_g_body, self._R_cam_nom_T.T)  # R_cam_nom^T @ (-g_body)
+            rel_px = rel_gx + PLATE_DZ_FROM_GREEN_M * up_cam[:, 0]
+            rel_py = rel_gy + PLATE_DZ_FROM_GREEN_M * up_cam[:, 1]
+            rel_pz = rel_gz + PLATE_DZ_FROM_GREEN_M * up_cam[:, 2] - PLATE_DBACK_FROM_GREEN_M
+            d_p = (-rel_pz).clamp(min=0.3)
+            p_dx = ((rel_px / d_p) * self._cam_2fx_over_w).clamp(-1.5, 1.5)
+            p_dy = ((rel_py / d_p) * self._cam_2fy_over_h).clamp(-1.5, 1.5)
+            self.plate_mem_dx = torch.where(det, p_dx, self.plate_mem_dx)
+            self.plate_mem_dy = torch.where(det, p_dy, self.plate_mem_dy)
+        # 6. Persistent green-beacon memory across the full flight
         self.vis_mem_dx = torch.where(det, e.vis_dx, self.vis_mem_dx)
         self.vis_mem_dy = torch.where(det, e.vis_dy, self.vis_mem_dy)
         self.vis_mem_r = torch.where(det, e.vis_r_norm, self.vis_mem_r)
         self.vis_seen_ever = torch.where(det, torch.ones_like(self.vis_seen_ever), self.vis_seen_ever)
+
+    def _build_extra_tensor(self, ids: torch.Tensor | None = None) -> torch.Tensor:
+        sl = slice(None) if ids is None else ids
+        if self.feature_version >= 3:
+            return torch.stack((
+                (self.t_air[sl] / 2.5).clamp(0.0, 1.5),
+                self.drag_decel_ema[sl].clamp(-3.0, 5.0),
+                self.lam_dot_x[sl].clamp(-3.0, 3.0),
+                self.lam_dot_y[sl].clamp(-3.0, 3.0),
+                self.vis_r_dot[sl].clamp(-3.0, 3.0),
+                self.vis_mem_dx[sl].clamp(-1.5, 1.5),
+                self.vis_mem_dy[sl].clamp(-1.5, 1.5),
+                self.vis_mem_r[sl].clamp(0.0, 1.0),
+                self.plate_mem_dx[sl].clamp(-1.5, 1.5),
+                self.plate_mem_dy[sl].clamp(-1.5, 1.5),
+                self.vis_seen_ever[sl],
+            ), dim=-1)
+        return torch.stack((
+            ((self.v_launch_int[sl] - 18.63) / 3.0).clamp(-3.0, 3.0),
+            self.drag_decel_ema[sl].clamp(-3.0, 5.0),
+            self.lam_dot_x[sl].clamp(-3.0, 3.0),
+            self.lam_dot_y[sl].clamp(-3.0, 3.0),
+            self.vis_mem_dx[sl].clamp(-1.5, 1.5),
+            self.vis_mem_dy[sl].clamp(-1.5, 1.5),
+            self.vis_mem_r[sl].clamp(0.0, 1.0),
+            self.vis_seen_ever[sl],
+        ), dim=-1)
 
     def _augment_obs(self, obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         if self.feature_version < 2:
             return obs
         B = self.num_envs
         # Mask out absolute sim_time (index 20 in each 22-dim frame) from Actor obs
-        # so the policy CANNOT memorize open-loop timing curves!
+        # so the policy relies on clean post-release t_air + IMU + visual closed-loop guidance!
         hist = obs["actor"].view(B, self.env.obs_stack, self.env.obs_frame_dim).clone()
         hist[:, :, 20] = 0.0
         actor_base = hist.reshape(B, self.env.actor_dim)
-        extra = torch.stack((
-            ((self.v_launch_int - 18.63) / 3.0).clamp(-3.0, 3.0),
-            self.drag_decel_ema.clamp(-3.0, 5.0),
-            self.lam_dot_x.clamp(-3.0, 3.0),
-            self.lam_dot_y.clamp(-3.0, 3.0),
-            self.vis_mem_dx.clamp(-1.5, 1.5),
-            self.vis_mem_dy.clamp(-1.5, 1.5),
-            self.vis_mem_r.clamp(0.0, 1.0),
-            self.vis_seen_ever,
-        ), dim=-1)
+        extra = self._build_extra_tensor()
         return {
             "actor": torch.cat((actor_base, extra), dim=-1),
             "critic": torch.cat((obs["critic"], extra), dim=-1),
@@ -233,32 +308,34 @@ class OuterLoopGuidedEnv:
 
     @torch.no_grad()
     def step(self, outer_actions: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, dict[str, Any]]:
-        cmd_norm = outer_actions.to(device=self.device, dtype=torch.float32).clamp(-1.0, 1.0)
+        raw_cmd = outer_actions.to(device=self.device, dtype=torch.float32).clamp(-1.0, 1.0)
+        prev_cmd = self.last_outer_cmd
+        if self.feature_version >= 3:
+            # 1st-order outer-loop command filter (0.70*new + 0.30*prev) suppresses 20ms chatter
+            cmd_norm = (0.70 * raw_cmd + 0.30 * prev_cmd).clamp(-1.0, 1.0)
+        else:
+            cmd_norm = raw_cmd
         # Zero outer command while on launch rail
-        cmd_norm = torch.where(self.env.rail_on[:, None], torch.zeros_like(cmd_norm), cmd_norm)
+        was_on_rail = self.env.rail_on
+        cmd_norm = torch.where(was_on_rail[:, None], torch.zeros_like(cmd_norm), cmd_norm)
+        d_ocmd_sq = ((cmd_norm - prev_cmd) ** 2).sum(dim=-1)
         self.last_outer_cmd = cmd_norm
 
         # Inject current outer command into inner-loop observation & query frozen Stage 1 controller
         cur_frame = self._make_inner_frame(self.env.b_idx, cmd_norm)
         inner_in = torch.cat((self.inner_history[:, 1:, :], cur_frame.unsqueeze(1)), dim=1)
         fin_act = self.inner(inner_in.reshape(self.num_envs, self.inner.actor_dim))
-        fin_act = torch.where(self.env.rail_on[:, None], torch.zeros_like(fin_act), fin_act)
+        fin_act = torch.where(was_on_rail[:, None], torch.zeros_like(fin_act), fin_act)
 
         obs, rew, dones, info = self.env.step(fin_act)
+        if self.feature_version >= 3:
+            # Light outer-loop smoothness penalty to prevent 20ms non-minimum-phase oscillation
+            rew = rew - torch.where((~was_on_rail) & (~dones), 0.06 * d_ocmd_sq, torch.zeros_like(rew))
         if self.feature_version >= 2:
             self._update_onboard_memory()
             if "trunc_ids" in info and "trunc_critic_obs" in info:
                 t_ids = info["trunc_ids"]
-                extra_t = torch.stack((
-                    ((self.v_launch_int[t_ids] - 18.63) / 3.0).clamp(-3.0, 3.0),
-                    self.drag_decel_ema[t_ids].clamp(-3.0, 5.0),
-                    self.lam_dot_x[t_ids].clamp(-3.0, 3.0),
-                    self.lam_dot_y[t_ids].clamp(-3.0, 3.0),
-                    self.vis_mem_dx[t_ids].clamp(-1.5, 1.5),
-                    self.vis_mem_dy[t_ids].clamp(-1.5, 1.5),
-                    self.vis_mem_r[t_ids].clamp(0.0, 1.0),
-                    self.vis_seen_ever[t_ids],
-                ), dim=-1)
+                extra_t = self._build_extra_tensor(t_ids)
                 info["trunc_critic_obs"] = torch.cat((info["trunc_critic_obs"], extra_t), dim=-1)
 
         # Commit updated inner-loop history & reset onboard memory for finished worlds

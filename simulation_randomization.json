@@ -16,9 +16,9 @@
   "position": {
     "enabled": true,
     "seed": null,
-    "inner_radius_m": 23.0,
-    "outer_radius_m": 27.0,
-    "reference_radius_m": 25.0,
+    "inner_radius_m": 24.5,
+    "outer_radius_m": 26.5,
+    "reference_radius_m": 25.5,
     "sector_angle_deg": 40.0,
     "show_region": true,
     "height": {
@@ -141,14 +141,14 @@
   "launch_speed": {
     "randomization_enabled": true,
     "distance_matched": true,
-    "ref_radius_m": 25.0,
-    "ref_speed_m_s": 18.63,
-    "slope_m_s_per_m": 0.48,
+    "ref_radius_m": 25.5,
+    "ref_speed_m_s": 19.25,
+    "slope_m_s_per_m": 0.47,
     "scatter_m_s": 0.2,
-    "value_m_s": 18.63,
+    "value_m_s": 19.25,
     "range_m_s": [
-      17.3,
-      20.0
+      18.4,
+      20.1
     ],
     "stroke_m": 0.5
   },
@@ -222,47 +222,177 @@
   "body_dynamics": {
     "guide": "本体质量、质心（CG）与三轴转动惯量随机化，覆盖电池/线束装偏与称重误差（室内实战标定版）。",
     "randomization_enabled": true,
-    "mass_scale": {"value": 1.0, "range": [0.96, 1.04]},
-    "com_offset_x_m": {"value": 0.0, "range": [-0.0015, 0.0015]},
-    "com_offset_y_m": {"value": 0.0, "range": [-0.0015, 0.0015]},
-    "com_offset_z_m": {"value": 0.0, "range": [-0.0025, 0.0025]},
-    "inertia_scale": {"value": 1.0, "range": [0.92, 1.08]}
+    "mass_scale": {
+      "value": 1.0,
+      "range": [
+        0.96,
+        1.04
+      ]
+    },
+    "com_offset_x_m": {
+      "value": 0.0,
+      "range": [
+        -0.0015,
+        0.0015
+      ]
+    },
+    "com_offset_y_m": {
+      "value": 0.0,
+      "range": [
+        -0.0015,
+        0.0015
+      ]
+    },
+    "com_offset_z_m": {
+      "value": 0.0,
+      "range": [
+        -0.0025,
+        0.0025
+      ]
+    },
+    "inertia_scale": {
+      "value": 1.0,
+      "range": [
+        0.92,
+        1.08
+      ]
+    }
   },
   "aero_uncertainty": {
     "guide": "气动系数不确定性、四片大固定X翼装配微扭转(±0.5度)与四片尾板独立机械零位偏差(±0.8度)。",
     "randomization_enabled": true,
-    "cl_alpha_scale": {"value": 1.0, "range": [0.90, 1.10]},
-    "drag_scale": {"value": 1.0, "range": [0.90, 1.10]},
-    "stall_angle_offset_deg": {"value": 0.0, "range": [-2.0, 2.0]},
-    "cp_offset_chord": {"value": 0.0, "range": [-0.03, 0.03]},
-    "fin_trim_half_range_deg": {"value": 0.0, "range": [0.0, 0.8]},
-    "fixed_wing_twist_half_range_deg": {"value": 0.0, "range": [0.0, 0.5]}
+    "cl_alpha_scale": {
+      "value": 1.0,
+      "range": [
+        0.9,
+        1.1
+      ]
+    },
+    "drag_scale": {
+      "value": 1.0,
+      "range": [
+        0.9,
+        1.1
+      ]
+    },
+    "stall_angle_offset_deg": {
+      "value": 0.0,
+      "range": [
+        -2.0,
+        2.0
+      ]
+    },
+    "cp_offset_chord": {
+      "value": 0.0,
+      "range": [
+        -0.03,
+        0.03
+      ]
+    },
+    "fin_trim_half_range_deg": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        0.8
+      ]
+    },
+    "fixed_wing_twist_half_range_deg": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        0.5
+      ]
+    }
   },
   "launch_tip_off": {
     "guide": "弹射离架瞬间的初始装填滚转角(±2.5度)与三轴初始角速度扰动(±15度/秒)，贴近真实滑轨离架。",
     "randomization_enabled": true,
-    "initial_roll_deg": {"value": 0.0, "range": [-2.5, 2.5]},
-    "pitch_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]},
-    "yaw_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]},
-    "roll_rate_deg_s": {"value": 0.0, "range": [-15.0, 15.0]}
+    "initial_roll_deg": {
+      "value": 0.0,
+      "range": [
+        -2.5,
+        2.5
+      ]
+    },
+    "pitch_rate_deg_s": {
+      "value": 0.0,
+      "range": [
+        -15.0,
+        15.0
+      ]
+    },
+    "yaw_rate_deg_s": {
+      "value": 0.0,
+      "range": [
+        -15.0,
+        15.0
+      ]
+    },
+    "roll_rate_deg_s": {
+      "value": 0.0,
+      "range": [
+        -15.0,
+        15.0
+      ]
+    }
   },
   "perception_and_contact": {
     "guide": "机头相机固定向下倾斜5度并叠加安装微偏(±0.5度)、绿灯视觉检测像素抖动/随机漏检，以及顶部27.5度停机板接触摩擦随机化。",
     "randomization_enabled": true,
-    "camera_pitch_offset_deg": {"value": -5.0, "range": [-5.5, -4.5]},
-    "camera_yaw_offset_deg": {"value": 0.0, "range": [-0.5, 0.5]},
-    "vision_pixel_jitter_px": {"value": 0.0, "range": [0.0, 2.0]},
-    "vision_dropout_prob": {"value": 0.0, "range": [0.0, 0.05]},
-    "landing_plate_friction": {"value": 1.0, "range": [0.4, 1.2]}
+    "camera_pitch_offset_deg": {
+      "value": -5.0,
+      "range": [
+        -5.5,
+        -4.5
+      ]
+    },
+    "camera_yaw_offset_deg": {
+      "value": 0.0,
+      "range": [
+        -0.5,
+        0.5
+      ]
+    },
+    "vision_pixel_jitter_px": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        2.0
+      ]
+    },
+    "vision_dropout_prob": {
+      "value": 0.0,
+      "range": [
+        0.0,
+        0.05
+      ]
+    },
+    "landing_plate_friction": {
+      "value": 1.0,
+      "range": [
+        0.4,
+        1.2
+      ]
+    }
   },
   "launch_rail": {
     "guide": "0.5m倾斜发射滑轨与滑块挂钩弹射机构：飞船180度倒置使机腹两个小挂钩朝向地面，勾住下方滑块销轴，滑块骑在0.5m导轨上方沿约33度滑轨滑行至约0.7m最高点离轨起飞。",
     "enabled": true,
     "invert_ship_180": true,
-    "rail_length_m": 0.50,
+    "rail_length_m": 0.5,
     "slider_mass_kg": 0.045,
-    "rail_friction_mu": {"value": 0.06, "range": [0.03, 0.10]},
-    "hook_pos_body_m": [-0.0007, 0.0235, -0.0580],
+    "rail_friction_mu": {
+      "value": 0.06,
+      "range": [
+        0.03,
+        0.1
+      ]
+    },
+    "hook_pos_body_m": [
+      -0.0007,
+      0.0235,
+      -0.058
+    ],
     "hook_tip_off_gain": 0.08
   }
 }

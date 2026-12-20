@@ -2466,13 +2466,19 @@ class GpuDartVecEnv:
         )
         base_upper = 20.0 + r_close
         base_lower = -5.0 + r_close
+        closest_nose_z = self.landing_target_world[2] + self.closest_rel_xyz[:, 2]
         red_impact = (base_upper_hit
                       | self.entered_red_zone
-                      | ((self.landing_target_world[2] + self.closest_rel_xyz[:, 2]) >= 0.87))
+                      | (closest_nose_z >= 0.87))
         base_rew = torch.where(red_impact, base_upper, base_lower)
         r_term = torch.where(term_code == 2, base_rew, r_term)
-        # Ground/miss must always be strongly worse than hitting the base
-        r_term = torch.where(term_code >= 3, -40.0 - 30.0 * d_m.clamp(max=5.0), r_term)
+        # Smooth the over-plate cliff: if the nose skimmed right over the top plate
+        # (min_dist < 0.22m and closest_nose_z >= 1.10m) before landing behind the base,
+        # award symmetric upper near-miss credit instead of a harsh -40 ground penalty
+        # so the policy aims dead-center at the plate instead of systematically aiming low!
+        over_plate_skim = (term_code >= 3) & (d_m < 0.22) & (closest_nose_z >= 1.10)
+        ground_rew = torch.where(over_plate_skim, base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
+        r_term = torch.where(term_code >= 3, ground_rew, r_term)
 
         shaping = r_prog + r_align + r_vis + r_stab + r_smooth
         # Terminal step carries only the terminal score; never score post-impact

@@ -857,6 +857,9 @@ class DartGlideEnv(gym.Env):
                         r_term = 20.0 + r_close      # red box: small tier bonus
                     else:
                         r_term = -5.0 + r_close      # green lower base
+                elif d_min < 0.22 and float(step_info.get("closest_nose_z_m", 0.0)) >= 1.10:
+                    # Symmetric over-plate near-miss credit (matches gpu_dart_env.py)
+                    r_term = 20.0 + r_close
                 else:
                     r_term = -40.0 - 30.0 * min(d_min, 5.0)
 
