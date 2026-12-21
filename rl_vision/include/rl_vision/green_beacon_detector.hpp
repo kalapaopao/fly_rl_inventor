@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rl_vision/types.hpp"
+#include <array>
 #include <vector>
 
 namespace rl_vision {
@@ -44,13 +45,22 @@ struct DetectorConfig {
     float track_gate_px = 180.0f;   // Soft distance scale for temporal proximity bonus
 };
 
-/// Optional prior from tracker to enable fast ROI scan and distractor rejection.
+/// Optional prior from tracker and/or asynchronous TPU YOLO gate
+/// to enable fast ROI scan and semantic distractor rejection.
 struct SearchPrior {
+    static constexpr int kMaxGateRegions = 8;
+
     bool valid = false;
     float u_px = 0.0f;
     float v_px = 0.0f;
     float radius_px = 8.0f;
     float gate_px = 180.0f;
+
+    /// When gate_active is true, detector ONLY searches inside gate_regions[0..num_gate_regions-1].
+    /// If gate_active is true and num_gate_regions == 0, detector returns empty immediately.
+    bool gate_active = false;
+    int num_gate_regions = 0;
+    std::array<BBox, kMaxGateRegions> gate_regions{};
 };
 
 /// Fast, zero-dependency C++17 green-beacon detector supporting NV21, I420, RGB888, BGR888.

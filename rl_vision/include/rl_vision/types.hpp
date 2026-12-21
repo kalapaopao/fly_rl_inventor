@@ -71,6 +71,7 @@ struct DetectionResult {
     float confidence = 0.0f;     // [0, 1] composite quality score
     bool shape_reliable = false; // area_px >= 9 (matches green_light_detector.py)
     bool used_roi = false;       // Whether fast ROI scan succeeded
+    bool used_yolo_gate = false; // Whether search was constrained by YoloGate
     int num_candidates = 0;      // Number of valid blobs before selection
 };
 

@@ -1,5 +1,39 @@
+# Build outputs
 build/
 build_*/
+cmake-build-*/
 *.o
 *.a
+*.so
+*.dll
 *.exe
+*.out
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Raw datasets, videos, and large model weights
+dataset_raw/
+datasets/
+*.avi
+*.mp4
+*.mov
+*.nv21
+*.yuv
+*.ppm
+*.pt
+*.pth
+*.onnx
+*.cvimodel
+*.npz
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

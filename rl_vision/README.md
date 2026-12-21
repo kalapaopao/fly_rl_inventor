@@ -11,7 +11,8 @@
 3. **抗过曝白心 + 绿晕融合**：解决实机 3ms 曝光下绿灯中心过曝变白导致质心漂移或漏检的问题；仅以真实绿色像素起种，纯白背景灯（无绿晕）不会被误检。
 4. **两级 ROI + 粗精搜索加速**：追踪锁定时仅在卡尔曼预测位置周围执行 `stride=1` 局部 ROI 扫描；丢失时自动回退全图 `stride=2` 粗扫 + `stride=1` 局部精修，兼顾 80fps 帧率与亚像素精度。
 5. **2D 恒速卡尔曼追踪与门限抗干扰**：支持变帧间隔 `dt`，过滤单帧反光/干扰跳变，并提供短时惯性预测供 ROI 锁定。
-6. **与 RL 训练环境严格对齐的观测输出**：直接输出 7 维基础视觉观测、Stage 2 v2 外环 8 维记忆/捷联视线角速度特征、完整 22 维 Actor 观测帧，以及兼容 `uart_v2_frames.py` 的 CMD `0x01` 遥测字段。
+6. **异步 TPU YOLO 语义门控（`YoloGate` + `AsyncYoloWorker`）**：支持 VPSS 双通道异步融合（TPU 30~60Hz 跑 INT8 YOLO 检出 `base`/`green_light` 合法区域，CPU 80Hz 主线程仅在门控区域内精扫亚像素绿灯），**零阻塞、彻底抑制远距绿光误检，且 RL 观测接口 100% 不变**。
+7. **与 RL 训练环境严格对齐的观测输出**：直接输出 7 维基础视觉观测、Stage 2 v2 外环 8 维记忆/捷联视线角速度特征、完整 22 维 Actor 观测帧，以及兼容 `uart_v2_frames.py` 的 CMD `0x01` 遥测字段。
 
 ---
 
@@ -38,12 +39,14 @@ rl_vision/
 ├── README.md
 ├── include/rl_vision/
 │   ├── types.hpp                   # 相机内参、ImageView、检测与 RL 观测结构体
-│   ├── green_beacon_detector.hpp   # 绿灯鲁棒检测器（NV21/I420/RGB + 过曝融合 + ROI）
+│   ├── green_beacon_detector.hpp   # 绿灯鲁棒检测器（NV21/I420/RGB + 过曝融合 + ROI/YoloGate）
 │   ├── beacon_kalman_tracker.hpp   # 2D 恒速卡尔曼追踪器
+│   ├── yolo_gate.hpp               # 异步 TPU YOLO 门控、Letterbox 坐标映射与非阻塞 Worker
 │   └── rl_vision_frontend.hpp      # 一站式 RL 视觉前端（80Hz 视觉 + 50Hz 外环特征）
 ├── src/
 │   ├── green_beacon_detector.cpp
 │   ├── beacon_kalman_tracker.cpp
+│   ├── yolo_gate.cpp
 │   └── rl_vision_frontend.cpp
 ├── examples/
 │   └── nano_rl_vision_demo.cpp     # 80Hz NV21 模拟流与耗时基准

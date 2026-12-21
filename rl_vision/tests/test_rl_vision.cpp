@@ -1,8 +1,10 @@
 #include "rl_vision/rl_vision_frontend.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 using namespace rl_vision;
@@ -207,6 +209,102 @@ void test_kalman_gate_rejects_single_frame_distractor() {
     check(st.locked && nearf(st.u_px, 645.0f, 15.0f), "Tracker should coast near true target");
 }
 
+void test_yolo_gate_rejects_huge_bright_green_distractor() {
+    const int W = 1280, H = 720;
+    std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3, 18);
+
+    // Huge bright fake green distractor at (260, 220) (e.g. venue screen / reflection)
+    draw_circle_rgb(rgb, W, H, 260.0f, 220.0f, 28.0f, 10, 250, 15);
+    // Small real distant green beacon at (740, 320)
+    draw_circle_rgb(rgb, W, H, 740.0f, 320.0f, 5.0f, 10, 220, 20);
+
+    ImageView view{PixelFormat::kRGB888, W, H, rgb.data(), nullptr, nullptr, W * 3, 0, 0, 1088};
+
+    RlVisionConfig cfg{};
+    cfg.yolo_gate.enabled = true;
+    cfg.yolo_gate.require_yolo_for_acquire = true;
+    cfg.yolo_gate.max_age_s = 0.15f;
+    RlVisionFrontend fe(cfg);
+
+    // Before YOLO arrives: must NOT acquire the huge fake green distractor
+    const VisionFrameOutput out_wait = fe.process_frame(view, 0.05);
+    check(!out_wait.detection.detected, "YoloGate blocks unverified distractor before YOLO arrives");
+
+    // TPU YOLO publishes a `base` box around the real distant base (700..780, 280..420)
+    YoloGateSnapshot snap{};
+    snap.timestamp_s = 0.09;
+    snap.frame_seq = 1;
+    snap.add_box(YoloBox{700.0f, 280.0f, 780.0f, 420.0f, 0.82f, YoloClassId::kBase});
+    fe.update_yolo_gate(snap);
+
+    const VisionFrameOutput out_gated = fe.process_frame(view, 0.10);
+    check(out_gated.detection.detected, "YoloGate detects real small beacon inside base box");
+    check(out_gated.detection.used_yolo_gate, "YoloGate flag is set");
+    check(nearf(out_gated.detection.u_px, 740.0f, 1.5f), "YoloGate locks onto real beacon u=740, ignoring distractor");
+    check(nearf(out_gated.detection.v_px, 320.0f, 1.5f), "YoloGate locks onto real beacon v=320");
+
+    // Stale YOLO (t=0.40s, age=0.31s > 0.15s) while already locked:
+    // Kalman ROI fallback keeps tracking real beacon at (740, 320) without jumping to (260, 220)
+    const VisionFrameOutput out_stale = fe.process_frame(view, 0.40);
+    check(out_stale.detection.detected, "Stale YOLO falls back to strict Kalman ROI when locked");
+    check(nearf(out_stale.detection.u_px, 740.0f, 1.5f), "Kalman ROI fallback stays on real beacon");
+}
+
+class MockYoloRunner : public IYoloRunner {
+public:
+    bool infer(const ImageView& resized_img, double timestamp_s, YoloGateSnapshot& out) override {
+        (void)resized_img;
+        (void)timestamp_s;
+        LetterboxTransform tf{};
+        tf.src_width = 1280;
+        tf.src_height = 720;
+        tf.src_crop_width = 1088;
+        tf.dst_width = 320;
+        tf.dst_height = 320;
+        tf.keep_aspect_letterbox = true;
+        // Center of 320x320 letterbox maps to center of 1088x720 crop -> (640, 360)
+        out.add_box(map_yolo_box_to_camera(140.0f, 140.0f, 180.0f, 180.0f, 0.90f, YoloClassId::kBase, tf));
+        return true;
+    }
+};
+
+void test_letterbox_and_async_yolo_worker() {
+    LetterboxTransform tf{};
+    tf.src_width = 1280;
+    tf.src_height = 720;
+    tf.src_crop_width = 1088;
+    tf.dst_width = 320;
+    tf.dst_height = 320;
+    tf.keep_aspect_letterbox = true;
+
+    const YoloBox mapped = map_yolo_box_to_camera(160.0f, 160.0f, 160.0f, 160.0f, 0.9f, YoloClassId::kBase, tf);
+    check(nearf(mapped.x0, 640.0f, 1.0f), "Letterbox center maps to camera x=640");
+    check(nearf(mapped.y0, 360.0f, 1.0f), "Letterbox center maps to camera y=360");
+
+    RlVisionConfig cfg{};
+    cfg.yolo_gate.enabled = true;
+    RlVisionFrontend fe(cfg);
+
+    MockYoloRunner mock_runner;
+    AsyncYoloWorker worker(&mock_runner, &fe.yolo_gate_buffer());
+    worker.start();
+
+    std::vector<uint8_t> small_rgb(320 * 320 * 3, 20);
+    ImageView ch1{PixelFormat::kRGB888, 320, 320, small_rgb.data(), nullptr, nullptr, 320 * 3, 0, 0, 0};
+    worker.submit_frame(ch1, 1.25);
+
+    // Wait briefly for async thread to publish
+    for (int i = 0; i < 50 && worker.frames_inferred() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    worker.stop();
+
+    check(worker.frames_inferred() >= 1, "AsyncYoloWorker inferred submitted frame");
+    const YoloGateSnapshot snap = fe.yolo_gate_buffer().latest();
+    check(snap.count == 1 && nearf(static_cast<float>(snap.timestamp_s), 1.25f, 1e-4f),
+          "AsyncYoloWorker published snapshot into frontend YoloGateBuffer");
+}
+
 } // namespace
 
 int main() {
@@ -214,6 +312,8 @@ int main() {
     test_rl_observation_exact_alignment();
     test_outer_memory_and_actor_frame_22();
     test_kalman_gate_rejects_single_frame_distractor();
+    test_yolo_gate_rejects_huge_bright_green_distractor();
+    test_letterbox_and_async_yolo_worker();
 
     if (g_failures == 0) {
         std::printf("PASS all rl_vision C++ tests!\n");

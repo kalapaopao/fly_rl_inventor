@@ -3,6 +3,7 @@
 #include "rl_vision/types.hpp"
 #include "rl_vision/green_beacon_detector.hpp"
 #include "rl_vision/beacon_kalman_tracker.hpp"
+#include "rl_vision/yolo_gate.hpp"
 
 #include <array>
 
@@ -13,6 +14,7 @@ struct RlVisionConfig {
     CameraIntrinsics camera{};
     DetectorConfig detector{};
     TrackerConfig tracker{};
+    YoloGateConfig yolo_gate{};
 
     // Coordinate & mounting convention (matches rl_policy_controller.py & outer_loop_env.py)
     bool invert_180 = true;
@@ -53,6 +55,13 @@ public:
 
     const RlVisionConfig& config() const { return cfg_; }
 
+    /// Thread-safe: publish latest asynchronous TPU YOLO detection snapshot (called at 30..60Hz).
+    void update_yolo_gate(const YoloGateSnapshot& snapshot);
+
+    /// Access internal thread-safe YoloGateBuffer (e.g. to bind directly to AsyncYoloWorker).
+    YoloGateBuffer& yolo_gate_buffer() { return yolo_buffer_; }
+    const YoloGateBuffer& yolo_gate_buffer() const { return yolo_buffer_; }
+
     /// Process a single camera frame (NV21, I420, RGB888, or BGR888) at monotonic timestamp `timestamp_s`.
     /// Call this at camera rate (~80Hz).
     VisionFrameOutput process_frame(const ImageView& img, double timestamp_s);
@@ -87,6 +96,7 @@ private:
     RlVisionConfig cfg_;
     GreenBeaconDetector detector_;
     BeaconKalmanTracker tracker_;
+    YoloGateBuffer yolo_buffer_;
 
     // Last RL vision observation state (mirrors FastPinholeVision.last_obs)
     RlVisionObs last_vis_{};

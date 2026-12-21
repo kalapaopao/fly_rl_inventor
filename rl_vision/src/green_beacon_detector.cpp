@@ -310,7 +310,75 @@ DetectionResult GreenBeaconDetector::detect(const ImageView& img, const SearchPr
         active_x1 = active_x0 + img.crop_width;
     }
 
-    // Stage 1: Fast stride=1 ROI search around Kalman prediction when locked
+    // Semantic YOLO-gated mode: NEVER scan outside allowed YOLO regions.
+    if (prior.gate_active) {
+        if (prior.num_gate_regions <= 0) {
+            return empty;
+        }
+
+        // Fast path: if Kalman tracker is locked, try intersection of Kalman ROI with gate regions first
+        if (prior.valid) {
+            const int half = std::max(
+                cfg_.roi_min_half_size_px,
+                static_cast<int>(std::ceil(cfg_.roi_radius_scale * std::max(prior.radius_px, 4.0f))));
+            const int rx0 = clamp_int(static_cast<int>(std::floor(prior.u_px)) - half, active_x0, active_x1 - 1);
+            const int ry0 = clamp_int(static_cast<int>(std::floor(prior.v_px)) - half, 0, img.height - 1);
+            const int rx1 = clamp_int(static_cast<int>(std::ceil(prior.u_px)) + half + 1, rx0 + 1, active_x1);
+            const int ry1 = clamp_int(static_cast<int>(std::ceil(prior.v_px)) + half + 1, ry0 + 1, img.height);
+
+            for (int i = 0; i < prior.num_gate_regions && i < SearchPrior::kMaxGateRegions; ++i) {
+                const BBox& g = prior.gate_regions[static_cast<size_t>(i)];
+                const int ix0 = std::max(rx0, clamp_int(g.x0, active_x0, active_x1 - 1));
+                const int iy0 = std::max(ry0, clamp_int(g.y0, 0, img.height - 1));
+                const int ix1 = std::min(rx1, clamp_int(g.x1 + 1, active_x0 + 1, active_x1));
+                const int iy1 = std::min(ry1, clamp_int(g.y1 + 1, 1, img.height));
+                if (ix1 > ix0 && iy1 > iy0) {
+                    RoiWindow win{ix0, iy0, ix1, iy1, 1};
+                    DetectionResult res = scan_window(img, win, prior, true);
+                    if (res.detected) {
+                        res.used_yolo_gate = true;
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // Fallback: scan each YOLO gate region (stride=1 for small/medium boxes, coarse+refine for huge boxes)
+        DetectionResult best_gated{};
+        int total_candidates = 0;
+        for (int i = 0; i < prior.num_gate_regions && i < SearchPrior::kMaxGateRegions; ++i) {
+            const BBox& g = prior.gate_regions[static_cast<size_t>(i)];
+            const int gx0 = clamp_int(g.x0, active_x0, active_x1 - 1);
+            const int gy0 = clamp_int(g.y0, 0, img.height - 1);
+            const int gx1 = clamp_int(g.x1 + 1, gx0 + 1, active_x1);
+            const int gy1 = clamp_int(g.y1 + 1, gy0 + 1, img.height);
+            const int pixels = (gx1 - gx0) * (gy1 - gy0);
+            const int stride = (pixels > 160000) ? std::max(1, cfg_.full_frame_stride) : 1;
+
+            RoiWindow win{gx0, gy0, gx1, gy1, stride};
+            DetectionResult cand = scan_window(img, win, prior, false);
+            if (cand.detected && stride > 1) {
+                const int pad = std::max(16, static_cast<int>(std::ceil(cand.radius_px * 1.5f)));
+                RoiWindow refine{};
+                refine.x0 = clamp_int(cand.bbox.x0 - pad, gx0, gx1 - 1);
+                refine.y0 = clamp_int(cand.bbox.y0 - pad, gy0, gy1 - 1);
+                refine.x1 = clamp_int(cand.bbox.x1 + pad + 1, refine.x0 + 1, gx1);
+                refine.y1 = clamp_int(cand.bbox.y1 + pad + 1, refine.y0 + 1, gy1);
+                refine.stride = 1;
+                DetectionResult fine = scan_window(img, refine, prior, false);
+                if (fine.detected) cand = fine;
+            }
+            total_candidates += cand.num_candidates;
+            if (cand.detected && (!best_gated.detected || cand.confidence > best_gated.confidence)) {
+                best_gated = cand;
+            }
+        }
+        best_gated.used_yolo_gate = true;
+        best_gated.num_candidates = total_candidates;
+        return best_gated;
+    }
+
+    // Stage 1 (non-gated traditional mode): Fast stride=1 ROI search around Kalman prediction when locked
     if (prior.valid) {
         const int half = std::max(
             cfg_.roi_min_half_size_px,

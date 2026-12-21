@@ -25,6 +25,7 @@ RlVisionFrontend::RlVisionFrontend(const RlVisionConfig& cfg)
 
 void RlVisionFrontend::reset() {
     tracker_.reset();
+    yolo_buffer_.reset();
     last_vis_ = RlVisionObs{};
     has_prev_valid_ = false;
     prev_valid_t_ = -1.0;
@@ -42,10 +43,62 @@ void RlVisionFrontend::reset() {
     vis_seen_ever_ = 0.0f;
 }
 
+void RlVisionFrontend::update_yolo_gate(const YoloGateSnapshot& snapshot) {
+    yolo_buffer_.publish(snapshot);
+}
+
 VisionFrameOutput RlVisionFrontend::process_frame(const ImageView& img, double timestamp_s) {
     VisionFrameOutput out{};
 
-    const SearchPrior prior = tracker_.make_search_prior(timestamp_s);
+    SearchPrior prior = tracker_.make_search_prior(timestamp_s);
+
+    // Apply asynchronous TPU YoloGate if enabled
+    if (cfg_.yolo_gate.enabled) {
+        const YoloGateSnapshot snap = yolo_buffer_.latest();
+        const bool fresh = (snap.timestamp_s >= 0.0) &&
+                           ((timestamp_s - snap.timestamp_s) <= static_cast<double>(cfg_.yolo_gate.max_age_s));
+
+        int active_x0 = 0;
+        int active_x1 = img.width;
+        if (img.crop_width > 0 && img.crop_width < img.width) {
+            active_x0 = (img.width - img.crop_width) / 2;
+            active_x1 = active_x0 + img.crop_width;
+        }
+
+        if (fresh) {
+            prior.gate_active = true;
+            prior.num_gate_regions = 0;
+            for (int i = 0; i < snap.count && i < YoloGateSnapshot::kMaxBoxes; ++i) {
+                const YoloBox& box = snap.boxes[static_cast<size_t>(i)];
+                const float min_sc = (box.class_id == YoloClassId::kBase)
+                    ? cfg_.yolo_gate.base_min_score
+                    : cfg_.yolo_gate.light_min_score;
+                if (box.score < min_sc) continue;
+                if (prior.num_gate_regions < SearchPrior::kMaxGateRegions) {
+                    prior.gate_regions[static_cast<size_t>(prior.num_gate_regions++)] =
+                        expand_yolo_box_to_bbox(box, cfg_.yolo_gate, active_x0, active_x1, img.height);
+                }
+            }
+        } else if (prior.valid && cfg_.yolo_gate.allow_tracker_fallback_when_stale) {
+            // Stale YOLO while already locked: stay strictly inside Kalman ROI (no full-frame distractor scan)
+            const int half = std::max(
+                cfg_.detector.roi_min_half_size_px,
+                static_cast<int>(std::ceil(cfg_.detector.roi_radius_scale * std::max(prior.radius_px, 4.0f))));
+            BBox kalman_box{};
+            kalman_box.x0 = std::max(active_x0, std::min(active_x1 - 1, static_cast<int>(std::floor(prior.u_px)) - half));
+            kalman_box.y0 = std::max(0, std::min(img.height - 1, static_cast<int>(std::floor(prior.v_px)) - half));
+            kalman_box.x1 = std::max(kalman_box.x0, std::min(active_x1 - 1, static_cast<int>(std::ceil(prior.u_px)) + half));
+            kalman_box.y1 = std::max(kalman_box.y0, std::min(img.height - 1, static_cast<int>(std::ceil(prior.v_px)) + half));
+            prior.gate_active = true;
+            prior.num_gate_regions = 1;
+            prior.gate_regions[0] = kalman_box;
+        } else if (cfg_.yolo_gate.require_yolo_for_acquire) {
+            // Stale/absent YOLO and not yet locked: block unverified acquisition
+            prior.gate_active = true;
+            prior.num_gate_regions = 0;
+        }
+    }
+
     out.detection = detector_.detect(img, prior);
     out.track = tracker_.update(out.detection, timestamp_s);
 

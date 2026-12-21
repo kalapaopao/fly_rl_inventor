@@ -8,11 +8,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(RL_VISION_BUILD_TESTS "Build rl_vision unit tests" ON)
 option(RL_VISION_BUILD_EXAMPLES "Build rl_vision demo & latency benchmark" ON)
 
+find_package(Threads REQUIRED)
+
 add_library(rl_vision STATIC
     src/green_beacon_detector.cpp
     src/beacon_kalman_tracker.cpp
+    src/yolo_gate.cpp
     src/rl_vision_frontend.cpp
 )
+
+target_link_libraries(rl_vision PUBLIC Threads::Threads)
 
 target_include_directories(rl_vision
     PUBLIC
