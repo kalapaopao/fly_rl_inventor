@@ -464,13 +464,13 @@ def run_once(argv=None):
         print(f'Actual root seed: {args.seed}; unified randomization: {not args.legacy_randomization}',flush=True)
         print(f'Launch reference XY: {info["position"]["xy_m"]} m; height: {info["position"]["height_m"]:.3f} m; '
               f'pitch/yaw: {info["pitch_deg"]:.2f}/{info["yaw_deg"]:.2f} deg. Reset repeats these conditions.',flush=True)
-        print('SPACE: launch | N: new randomized launch | R: ready | 1 wide, 2 follow, 3 front | H: lines | P: parameters',flush=True)
+        print('SPACE: launch | N: new randomized launch | R: ready | 1 wide, 2 follow, 3 front | H: lines | P: parameters | K: hide all HUD',flush=True)
         if front_window:
             print('GC4653 Front Camera window: nose camera image of this flight + detector result of the same '
                   'frame (yellow box, or an on-image status).',flush=True)
         if args.auto_launch:
             session.start();wall=time.perf_counter()
-        last_sync=0.;last_full_sync=0.;last_text=0.;force_text=True;force_full_sync=True;prev_texts=None
+        last_sync=0.;last_full_sync=0.;last_text=0.;force_text=True;force_full_sync=True;prev_texts=None;hide_all_hud=False
         sync_times=deque(maxlen=120);region_count=None
         while viewer.is_running():
             while events:
@@ -489,6 +489,7 @@ def run_once(argv=None):
                 elif key==72:show_lines=not show_lines
                 elif key==80:show_parameters=not show_parameters
                 elif key==90:show_zones=not show_zones
+                elif key==75:hide_all_hud=not hide_all_hud
                 elif key in (49,50,51,52,53,321,322,323,324,325):
                     with viewer.lock():
                         viewer.opt.geomgroup[:2]=1;viewer.opt.geomgroup[2:]=0
@@ -619,40 +620,43 @@ def run_once(argv=None):
                                  f'{ctrl_text}\n{fin_text}\n'
                                  f'{aoa_text}\n'
                                  f'{omega:.1f} / {angles["roll_rate_nose_deg_s"]:.1f} deg/s')
-                    texts=[(font,mujoco.mjtGridPos.mjGRID_TOPLEFT,left_labels,left_values),
-                           (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base\nH lines | P random parameters | Z reward zones',
-                            'PAUSED: experiment ended' if session.phase=='ENDED' else session.reason)]
-                    if vision_overlay:
-                        tel_v=controller.telemetry() if controller is not None else {}
-                        lv=getattr(controller,'last_vis',None) if controller is not None else None
-                        det_ok=bool(tel_v.get('vision_detected',False))
-                        v_labels='VISION MODE (4)\nStatus\nOffset dx / dy\nVel vdx / vdy\nBeacon radius r\nFrame age\nEst yaw / pitch'
-                        if isinstance(lv,dict):
-                            v_vals=(f'Single-window HUD\n{"LOCKED (GREEN)" if det_ok else "LOST / SEARCHING"}\n'
-                                    f'{float(lv.get("dx",0.0)):+.3f} / {float(lv.get("dy",0.0)):+.3f}\n'
-                                    f'{float(lv.get("vdx",0.0)):+.3f} / {float(lv.get("vdy",0.0)):+.3f}\n'
-                                    f'{float(lv.get("r_norm",0.0)):.3f}\n'
-                                    f'{float(lv.get("age_norm",0.0))*200.0:.1f} ms\n'
-                                    f'{float(tel_v.get("vision_yaw_deg") or 0.0):+.2f} / {float(tel_v.get("vision_pitch_deg") or 0.0):+.2f} deg')
-                        else:
-                            v_vals=(f'Single-window HUD\n{"LOCKED (GREEN)" if det_ok else "LOST / SEARCHING"}\n'
-                                    f'-- / --\n-- / --\n--\n--\n'
-                                    f'{tel_v.get("vision_yaw_deg","--")} / {tel_v.get("vision_pitch_deg","--")} deg')
-                        v_pos=mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT if show_parameters else mujoco.mjtGridPos.mjGRID_TOPRIGHT
-                        texts.append((font,v_pos,v_labels,v_vals))
-                    if show_parameters:
-                        from randomization_panel import text
-                        latest=session.rows[-1] if session.phase!='READY' and getattr(session,'rows',None) else None
-                        labels,values=text(m,d,info,camera,latest)
-                        texts.append((font,mujoco.mjtGridPos.mjGRID_TOPRIGHT,labels,values))
-                    if not (vision_overlay and show_parameters):
-                        br_labels='Seed\nRL Score Total\n  Prog / Align\n  Vis / Stab\n  Smooth / Term\n  MinDist'
-                        br_vals=(f'{args.seed}\n{rew_state["total"]:+.1f}\n'
-                                 f'{rew_state["prog"]:+.1f} / {rew_state["align"]:+.1f}\n'
-                                 f'{rew_state["vis"]:+.1f} / {rew_state["stab"]:+.1f}\n'
-                                 f'{rew_state["smooth"]:+.1f} / {rew_state["term"]:+.1f}\n'
-                                 f'{rew_state["min_d"]:.2f} m')
-                        texts.append((font,mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,br_labels,br_vals))
+                    if hide_all_hud:
+                        texts=[]
+                    else:
+                        texts=[(font,mujoco.mjtGridPos.mjGRID_TOPLEFT,left_labels,left_values),
+                               (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base\nH lines | P random parameters | Z reward zones | K hide all HUD',
+                                'PAUSED: experiment ended' if session.phase=='ENDED' else session.reason)]
+                        if vision_overlay:
+                            tel_v=controller.telemetry() if controller is not None else {}
+                            lv=getattr(controller,'last_vis',None) if controller is not None else None
+                            det_ok=bool(tel_v.get('vision_detected',False))
+                            v_labels='VISION MODE (4)\nStatus\nOffset dx / dy\nVel vdx / vdy\nBeacon radius r\nFrame age\nEst yaw / pitch'
+                            if isinstance(lv,dict):
+                                v_vals=(f'Single-window HUD\n{"LOCKED (GREEN)" if det_ok else "LOST / SEARCHING"}\n'
+                                        f'{float(lv.get("dx",0.0)):+.3f} / {float(lv.get("dy",0.0)):+.3f}\n'
+                                        f'{float(lv.get("vdx",0.0)):+.3f} / {float(lv.get("vdy",0.0)):+.3f}\n'
+                                        f'{float(lv.get("r_norm",0.0)):.3f}\n'
+                                        f'{float(lv.get("age_norm",0.0))*200.0:.1f} ms\n'
+                                        f'{float(tel_v.get("vision_yaw_deg") or 0.0):+.2f} / {float(tel_v.get("vision_pitch_deg") or 0.0):+.2f} deg')
+                            else:
+                                v_vals=(f'Single-window HUD\n{"LOCKED (GREEN)" if det_ok else "LOST / SEARCHING"}\n'
+                                        f'-- / --\n-- / --\n--\n--\n'
+                                        f'{tel_v.get("vision_yaw_deg","--")} / {tel_v.get("vision_pitch_deg","--")} deg')
+                            v_pos=mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT if show_parameters else mujoco.mjtGridPos.mjGRID_TOPRIGHT
+                            texts.append((font,v_pos,v_labels,v_vals))
+                        if show_parameters:
+                            from randomization_panel import text
+                            latest=session.rows[-1] if session.phase!='READY' and getattr(session,'rows',None) else None
+                            labels,values=text(m,d,info,camera,latest)
+                            texts.append((font,mujoco.mjtGridPos.mjGRID_TOPRIGHT,labels,values))
+                        if not (vision_overlay and show_parameters):
+                            br_labels='Seed\nRL Score Total\n  Prog / Align\n  Vis / Stab\n  Smooth / Term\n  MinDist'
+                            br_vals=(f'{args.seed}\n{rew_state["total"]:+.1f}\n'
+                                     f'{rew_state["prog"]:+.1f} / {rew_state["align"]:+.1f}\n'
+                                     f'{rew_state["vis"]:+.1f} / {rew_state["stab"]:+.1f}\n'
+                                     f'{rew_state["smooth"]:+.1f} / {rew_state["term"]:+.1f}\n'
+                                     f'{rew_state["min_d"]:.2f} m')
+                            texts.append((font,mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,br_labels,br_vals))
                     if texts!=prev_texts:
                         # Never wrap set_texts() inside viewer.lock() (avoids GIL <-> Simulate::mtx deadlock)
                         viewer.set_texts(texts)
