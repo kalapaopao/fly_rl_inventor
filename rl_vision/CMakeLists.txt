@@ -15,6 +15,8 @@ add_library(rl_vision STATIC
     src/beacon_kalman_tracker.cpp
     src/yolo_gate.cpp
     src/rl_vision_frontend.cpp
+    src/rl_policy_runner.cpp
+    src/uart_v2_codec.cpp
 )
 
 target_link_libraries(rl_vision PUBLIC Threads::Threads)
@@ -41,4 +43,7 @@ endif()
 if(RL_VISION_BUILD_EXAMPLES)
     add_executable(nano_rl_vision_demo examples/nano_rl_vision_demo.cpp)
     target_link_libraries(nano_rl_vision_demo PRIVATE rl_vision)
+
+    add_executable(rl_policy_comm_verify examples/rl_policy_comm_verify.cpp)
+    target_link_libraries(rl_policy_comm_verify PRIVATE rl_vision)
 endif()

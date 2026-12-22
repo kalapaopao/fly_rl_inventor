@@ -13,7 +13,10 @@
 | **绿灯鲁棒检测器** | `include/rl_vision/green_beacon_detector.hpp`<br/>`src/green_beacon_detector.cpp` | 已完成 | YUV420 直扫（免转 RGB）、过曝白心 + 绿晕融合（仅绿像素起种，忽略纯白灯）、两级 ROI + 粗精搜索、多特征评分与加权亚像素质心、支持 `YoloGate` 门控、运行期零堆内存分配 |
 | **2D 恒速卡尔曼追踪器** | `include/rl_vision/beacon_kalman_tracker.hpp`<br/>`src/beacon_kalman_tracker.cpp` | 已完成 | 变帧间隔 `dt`、新息门限抗单帧反光跳变、短时丢帧滑行预测、动态生成 ROI 先验 |
 | **异步 TPU YOLO 门控** | `include/rl_vision/yolo_gate.hpp`<br/>`src/yolo_gate.cpp` | 已完成 | `YoloClassId`（`kBase` + `kGreenLight`）、VPSS Letterbox 坐标逆映射 `map_yolo_box_to_camera`、线程安全双缓冲 `YoloGateBuffer`、`IYoloRunner` 推理抽象接口、非阻塞单槽丢旧保新 `AsyncYoloWorker` |
-| **RL 视觉前端** | `include/rl_vision/rl_vision_frontend.hpp`<br/>`src/rl_vision_frontend.cpp` | 已完成 | 80Hz `process_frame()` + 50Hz `update_outer_memory()` + `build_actor_frame_22()`，数值定义 100% 对齐上游仿真 `dart_rl_env.py`、`outer_loop_env.py` 与 `rl_policy_controller.py` |
+| **RL 视觉前端** | `include/rl_vision/rl_vision_frontend.hpp`<br/>`src/rl_vision_frontend.cpp` | 已完成 | 80Hz `process_frame()` + 50Hz `update_outer_memory()`（支持 v2 8 维与 **v3 11 维**含停机板投影）+ `build_actor_frame_22()` |
+| **RL 策略板端推理引擎** | `include/rl_vision/rl_policy_runner.hpp`<br/>`src/rl_policy_runner.cpp`<br/>`tools/export_rl_policy.py` | 已验证 | 纯 C++17 加载 `.rlp` 权重（已导出最佳模型 `outer_hier_20261220_185526`，full DR 90% 落板 / 100% 命中基地），PyTorch vs C++ 最大误差 `< 5e-7` |
+| **UART v2 协议编解码** | `include/rl_vision/uart_v2_codec.hpp`<br/>`src/uart_v2_codec.cpp` | 已验证 | 字节级对齐 `uart_v2_frames.py`（`CMD 0x01/0x02/0x03/0x04` + CRC16-CCITT-FALSE + 错帧 1 字节重同步） |
+| **端到端验证与部署脚本** | `examples/rl_policy_comm_verify.cpp`<br/>`build_riscv.sh`<br/>`tools/deploy_to_board.py` | 已完成 | 复用 Windows 侧现有 Xuantie-900 工具链一键交叉编译（WSL 零残留），一键 SFTP 部署并在 LicheeRV Nano 实机跑完精度/耗时/通信自检 |
 | **单元测试与性能基准** | `tests/test_rl_vision.cpp`<br/>`examples/nano_rl_vision_demo.cpp` | 已验证 | `g++ -std=c++17 -O2 -pthread -Wall -Wextra -Wpedantic` 零警告通过；6 组单测全 `PASS`；160 帧 `1280×720 NV21` 模拟流均耗时 **92.2 µs/帧**（ROI 命中 `159/160`） |
 | **板端数据采集工具** | `tools/dataset_recorder_maix.py`<br/>`tools/dataset_recorder_v4l2.cpp`<br/>`tools/README.md` | 已完成 | 锁定 3000 µs（3ms）手动曝光、居中裁剪 `1088×720`、无 OSD 污染，支持 MaixOS/MaixPy、PC OpenCV 与纯 Linux V4L2 |
 

@@ -88,16 +88,21 @@ struct RlVisionObs {
     float age_norm = 1.0f; // clamp(age_s / 0.5, 0.0, 1.0), 1.0 before first detection
 };
 
-/// Stage 2 v2 outer-loop strapdown LOS & persistent beacon memory features,
-/// 100% aligned with outer_loop_env.py & rl_policy_controller.py (feature_version == 2).
+/// Stage 2 outer-loop strapdown LOS & persistent beacon memory features,
+/// 100% aligned with outer_loop_env.py & rl_policy_controller.py (v2: 8 dims, v3: 11 dims).
 struct RlOuterMemoryFeatures {
-    float v_launch_norm = 0.0f;  // clamp((v_launch_int - 18.63) / 3.0, -3.0, 3.0)
+    // v2 & v3 common fields
+    float v_launch_norm = 0.0f;  // v2 only: clamp((v_launch_int - 18.63) / 3.0, -3.0, 3.0)
+    float t_air_norm = 0.0f;     // v3 only: clamp(t_air / 2.5, 0.0, 1.5)
     float drag_decel_ema = 0.0f; // clamp(ema(accel_z / 5.0), -3.0, 5.0)
     float lam_dot_x = 0.0f;      // strapdown inertial LOS rate X (yaw) in [-3, 3]
     float lam_dot_y = 0.0f;      // strapdown inertial LOS rate Y (pitch) in [-3, 3]
+    float vis_r_dot = 0.0f;      // v3 only: apparent radius growth rate EMA in [-3, 3]
     float vis_mem_dx = 0.0f;     // persistent last-valid dx in [-1.5, 1.5]
     float vis_mem_dy = 0.0f;     // persistent last-valid dy in [-1.5, 1.5]
     float vis_mem_r = 0.0f;      // persistent last-valid r_norm in [0, 1]
+    float plate_mem_dx = 0.0f;   // v3 only: pinhole-projected top plate dx in [-1.5, 1.5]
+    float plate_mem_dy = 0.0f;   // v3 only: pinhole-projected top plate dy in [-1.5, 1.5]
     float vis_seen_ever = 0.0f;  // 1.0 once green beacon has been acquired in current flight
 
     std::array<float, 8> to_array() const {
@@ -105,6 +110,17 @@ struct RlOuterMemoryFeatures {
             v_launch_norm, drag_decel_ema,
             lam_dot_x, lam_dot_y,
             vis_mem_dx, vis_mem_dy, vis_mem_r, vis_seen_ever
+        };
+    }
+
+    std::array<float, 11> to_array_v3() const {
+        return {
+            t_air_norm, drag_decel_ema,
+            lam_dot_x, lam_dot_y,
+            vis_r_dot,
+            vis_mem_dx, vis_mem_dy, vis_mem_r,
+            plate_mem_dx, plate_mem_dy,
+            vis_seen_ever
         };
     }
 };

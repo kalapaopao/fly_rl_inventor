@@ -7,6 +7,9 @@ namespace rl_vision {
 
 namespace {
 constexpr float kRadToDeg = 57.2957795130823208768f;
+constexpr float kDegToRad = 0.01745329251994329577f;
+constexpr float kPlateDzFromGreenM = 0.0767f;
+constexpr float kPlateDbackFromGreenM = 0.0977f;
 
 inline float clampf(float v, float lo, float hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
@@ -15,11 +18,43 @@ inline float clampf(float v, float lo, float hi) {
 
 RlVisionFrontend::RlVisionFrontend(const RlVisionConfig& cfg)
     : cfg_(cfg), detector_(cfg.detector), tracker_(cfg.tracker) {
-    // Exact camera pixel-rate -> rad/s conversion factors matching outer_loop_env.py
-    cam_sx_ = 5.0f * (static_cast<float>(cfg_.camera.width) / (2.0f * cfg_.camera.fx));
-    cam_sy_ = 5.0f * (static_cast<float>(cfg_.camera.height) / (2.0f * cfg_.camera.fy));
+    const float w = static_cast<float>(cfg_.camera.width);
+    const float h = static_cast<float>(cfg_.camera.height);
+    // Exact camera conversion factors matching outer_loop_env.py
+    cam_sx_ = 5.0f * (w / (2.0f * cfg_.camera.fx));
+    cam_sy_ = 5.0f * (h / (2.0f * cfg_.camera.fy));
+    cam_half_w_over_fx_ = 0.5f * w / cfg_.camera.fx;
+    cam_half_h_over_fy_ = 0.5f * h / cfg_.camera.fy;
+    cam_2fx_over_w_ = 2.0f * cfg_.camera.fx / w;
+    cam_2fy_over_h_ = 2.0f * cfg_.camera.fy / h;
+    cam_fx_r_ = cfg_.camera.fx * cfg_.camera.target_radius_m;
     gyro_sign_x_ = cfg_.invert_180 ? 1.0f : -1.0f;
     gyro_sign_y_ = cfg_.invert_180 ? -1.0f : 1.0f;
+
+    // Nominal R_cam_in_body = (R_inv if invert_180 else I) @ R_y @ R_p, stored transposed
+    const float cp = std::cos(cfg_.cam_pitch_nom_deg * kDegToRad);
+    const float sp = std::sin(cfg_.cam_pitch_nom_deg * kDegToRad);
+    const float cy = std::cos(cfg_.cam_yaw_nom_deg * kDegToRad);
+    const float sy = std::sin(cfg_.cam_yaw_nom_deg * kDegToRad);
+    // R_y @ R_p
+    float rcb[9] = {
+        cy,  sy * sp,  sy * cp,
+        0.0f,     cp,      -sp,
+       -sy,  cy * sp,  cy * cp
+    };
+    if (cfg_.invert_180) {
+        // Left-multiply by diag(-1, -1, 1) -> negate rows 0 and 1
+        for (int c = 0; c < 3; ++c) {
+            rcb[0 * 3 + c] = -rcb[0 * 3 + c];
+            rcb[1 * 3 + c] = -rcb[1 * 3 + c];
+        }
+    }
+    // Transpose into r_cam_nom_t_
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            r_cam_nom_t_[r * 3 + c] = rcb[c * 3 + r];
+        }
+    }
     reset();
 }
 
@@ -34,12 +69,16 @@ void RlVisionFrontend::reset() {
     last_valid_t_ = -1.0;
 
     v_launch_int_ = 0.0f;
+    t_air_ = 0.0f;
     drag_decel_ema_ = 0.0f;
     lam_dot_x_ = 0.0f;
     lam_dot_y_ = 0.0f;
+    vis_r_dot_ = 0.0f;
     vis_mem_dx_ = 0.0f;
     vis_mem_dy_ = 0.0f;
     vis_mem_r_ = 0.0f;
+    plate_mem_dx_ = 0.0f;
+    plate_mem_dy_ = 0.0f;
     vis_seen_ever_ = 0.0f;
 }
 
@@ -177,12 +216,14 @@ RlOuterMemoryFeatures RlVisionFrontend::update_outer_memory(const ImuSample& imu
                                                             bool on_rail,
                                                             float control_dt_s,
                                                             double now_s) {
-    // 1. On-rail IMU axial launch acceleration integral (nose = -Z_body -> forward = -accel_z)
+    // 1. On-rail IMU axial launch acceleration integral (v2) & post-release air clock (v3)
     const float a_fwd = clampf(-imu.accel_m_s2[2], 0.0f, 600.0f);
     if (on_rail) {
         v_launch_int_ += a_fwd * control_dt_s;
+        t_air_ = 0.0f;
         drag_decel_ema_ = 0.0f;
     } else {
+        t_air_ += control_dt_s;
         // 2. Free-flight axial drag deceleration EMA
         const float drag_n = clampf(imu.accel_m_s2[2] / 5.0f, -3.0f, 5.0f);
         drag_decel_ema_ = 0.88f * drag_decel_ema_ + 0.12f * drag_n;
@@ -196,7 +237,34 @@ RlOuterMemoryFeatures RlVisionFrontend::update_outer_memory(const ImuSample& imu
         lam_dot_x_ = 0.55f * lam_dot_x_ + 0.45f * raw_lx;
         lam_dot_y_ = 0.55f * lam_dot_y_ + 0.45f * raw_ly;
 
-        // 4. Persistent green-beacon memory
+        // 4. Apparent green-beacon radius growth rate EMA (v3)
+        if (vis_mem_r_ > 0.005f && control_dt_s > 1e-5f) {
+            const float raw_rdot = clampf((vis.r_norm - vis_mem_r_) / control_dt_s, -3.0f, 3.0f);
+            vis_r_dot_ = 0.60f * vis_r_dot_ + 0.40f * raw_rdot;
+        } else {
+            vis_r_dot_ *= 0.85f;
+        }
+
+        // 5. Onboard pinhole projection of top landing plate center (v3)
+        if (cfg_.outer_feature_version >= 3) {
+            const float r_px = std::max(vis.r_norm * 120.0f, 2.0f);
+            const float d_est = clampf(cam_fx_r_ / r_px, 0.8f, 30.0f);
+            const float rel_gx = vis.dx * cam_half_w_over_fx_ * d_est;
+            const float rel_gy = vis.dy * cam_half_h_over_fy_ * d_est;
+            const float rel_gz = -d_est;
+            const float neg_g[3] = {-imu.g_body[0], -imu.g_body[1], -imu.g_body[2]};
+            const float up_x = r_cam_nom_t_[0] * neg_g[0] + r_cam_nom_t_[1] * neg_g[1] + r_cam_nom_t_[2] * neg_g[2];
+            const float up_y = r_cam_nom_t_[3] * neg_g[0] + r_cam_nom_t_[4] * neg_g[1] + r_cam_nom_t_[5] * neg_g[2];
+            const float up_z = r_cam_nom_t_[6] * neg_g[0] + r_cam_nom_t_[7] * neg_g[1] + r_cam_nom_t_[8] * neg_g[2];
+            const float rel_px = rel_gx + kPlateDzFromGreenM * up_x;
+            const float rel_py = rel_gy + kPlateDzFromGreenM * up_y;
+            const float rel_pz = rel_gz + kPlateDzFromGreenM * up_z - kPlateDbackFromGreenM;
+            const float d_p = std::max(-rel_pz, 0.3f);
+            plate_mem_dx_ = clampf((rel_px / d_p) * cam_2fx_over_w_, -1.5f, 1.5f);
+            plate_mem_dy_ = clampf((rel_py / d_p) * cam_2fy_over_h_, -1.5f, 1.5f);
+        }
+
+        // 6. Persistent green-beacon memory
         vis_mem_dx_ = vis.dx;
         vis_mem_dy_ = vis.dy;
         vis_mem_r_ = vis.r_norm;
@@ -204,6 +272,7 @@ RlOuterMemoryFeatures RlVisionFrontend::update_outer_memory(const ImuSample& imu
     } else {
         lam_dot_x_ *= 0.85f;
         lam_dot_y_ *= 0.85f;
+        vis_r_dot_ *= 0.85f;
     }
 
     return current_outer_memory();
@@ -212,12 +281,16 @@ RlOuterMemoryFeatures RlVisionFrontend::update_outer_memory(const ImuSample& imu
 RlOuterMemoryFeatures RlVisionFrontend::current_outer_memory() const {
     RlOuterMemoryFeatures f{};
     f.v_launch_norm = clampf((v_launch_int_ - 18.63f) / 3.0f, -3.0f, 3.0f);
+    f.t_air_norm = clampf(t_air_ / 2.5f, 0.0f, 1.5f);
     f.drag_decel_ema = clampf(drag_decel_ema_, -3.0f, 5.0f);
     f.lam_dot_x = clampf(lam_dot_x_, -3.0f, 3.0f);
     f.lam_dot_y = clampf(lam_dot_y_, -3.0f, 3.0f);
+    f.vis_r_dot = clampf(vis_r_dot_, -3.0f, 3.0f);
     f.vis_mem_dx = clampf(vis_mem_dx_, -1.5f, 1.5f);
     f.vis_mem_dy = clampf(vis_mem_dy_, -1.5f, 1.5f);
     f.vis_mem_r = clampf(vis_mem_r_, 0.0f, 1.0f);
+    f.plate_mem_dx = clampf(plate_mem_dx_, -1.5f, 1.5f);
+    f.plate_mem_dy = clampf(plate_mem_dy_, -1.5f, 1.5f);
     f.vis_seen_ever = vis_seen_ever_;
     return f;
 }

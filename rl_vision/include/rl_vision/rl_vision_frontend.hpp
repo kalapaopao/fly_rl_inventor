@@ -18,6 +18,9 @@ struct RlVisionConfig {
 
     // Coordinate & mounting convention (matches rl_policy_controller.py & outer_loop_env.py)
     bool invert_180 = true;
+    float cam_pitch_nom_deg = -5.0f; // Nominal camera pitch offset (simulation_randomization.json)
+    float cam_yaw_nom_deg = 0.0f;    // Nominal camera yaw offset
+    int outer_feature_version = 3;   // 3 (default, 11 extra dims) or 2 (8 extra dims)
 
     // If true, use Kalman-filtered (u, v, vu, vv) for dx/dy/vdx/vdy on detected frames;
     // if false, use raw finite-difference velocity matching FastPinholeVision exactly.
@@ -106,20 +109,30 @@ private:
     float prev_valid_dy_ = 0.0f;
     double last_valid_t_ = -1.0;
 
-    // Strapdown camera angular rate conversion factors (matches outer_loop_env.py)
+    // Strapdown camera angular rate & v3 plate-projection factors (matches outer_loop_env.py)
     float cam_sx_ = 0.0f;
     float cam_sy_ = 0.0f;
+    float cam_half_w_over_fx_ = 0.0f;
+    float cam_half_h_over_fy_ = 0.0f;
+    float cam_2fx_over_w_ = 0.0f;
+    float cam_2fy_over_h_ = 0.0f;
+    float cam_fx_r_ = 0.0f;
     float gyro_sign_x_ = 1.0f;
     float gyro_sign_y_ = -1.0f;
+    float r_cam_nom_t_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; // row-major R_cam_nom^T
 
-    // Stage 2 v2 persistent flight-memory buffers
+    // Stage 2 v2/v3 persistent flight-memory buffers
     float v_launch_int_ = 0.0f;
+    float t_air_ = 0.0f;
     float drag_decel_ema_ = 0.0f;
     float lam_dot_x_ = 0.0f;
     float lam_dot_y_ = 0.0f;
+    float vis_r_dot_ = 0.0f;
     float vis_mem_dx_ = 0.0f;
     float vis_mem_dy_ = 0.0f;
     float vis_mem_r_ = 0.0f;
+    float plate_mem_dx_ = 0.0f;
+    float plate_mem_dy_ = 0.0f;
     float vis_seen_ever_ = 0.0f;
 };
 
