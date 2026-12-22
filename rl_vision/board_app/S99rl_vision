@@ -1,0 +1,75 @@
+#!/bin/sh
+# /etc/init.d/S99rl_vision - Power-on auto-start for LicheeRV Nano RL Vision + Triggered Flight Recorder.
+# Launches immediately in background without blocking rcS or requiring Wi-Fi DHCP,
+# and automatically respawns if camera ever exits unexpectedly.
+
+ROOT=/root/rl_vision_deploy
+CONF="$ROOT/config_boot.yaml"
+LOG=/tmp/rl_vision_boot.log
+PID_FILE=/tmp/rl_vision_autostart.pid
+
+start() {
+    if [ -f "$PID_FILE" ]; then
+        old_pid=$(cat "$PID_FILE" 2>/dev/null || :)
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            echo "S99rl_vision: already running (watchdog pid=$old_pid)"
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+
+    if [ ! -x "$ROOT/camera" ] || [ ! -f "$CONF" ]; then
+        echo "S99rl_vision: missing $ROOT/camera or $CONF" >> "$LOG"
+        return 3
+    fi
+
+    : > "$LOG"
+    (
+        cd "$ROOT" || exit 3
+        # Small settle delay after S07kmod2 / ISP modules load
+        sleep 2
+        while [ -f "$PID_FILE" ]; do
+            echo "[$(date +%Y-%m-%d_%H:%M:%S)] S99rl_vision: starting AUTO_BOOT=1 start.sh" >> "$LOG"
+            AUTO_BOOT=1 sh "$ROOT/start.sh" >> "$LOG" 2>&1
+            rc=$?
+            [ -f "$PID_FILE" ] || break
+            echo "[$(date +%Y-%m-%d_%H:%M:%S)] S99rl_vision: start.sh exited rc=$rc, respawning in 3s..." >> "$LOG"
+            sh "$ROOT/stop.sh" --recover >> "$LOG" 2>&1 || true
+            sleep 3
+            # Cap boot log size at 256KB in /tmp tmpfs
+            sz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+            if [ "$sz" -gt 262144 ]; then
+                tail -n 150 "$LOG" > "$LOG.tmp" 2>/dev/null && cat "$LOG.tmp" > "$LOG" && rm -f "$LOG.tmp" || :
+            fi
+        done
+        echo "S99rl_vision: watchdog exited cleanly" >> "$LOG"
+    ) </dev/null >>"$LOG" 2>&1 &
+
+    wpid=$!
+    printf '%s\n' "$wpid" > "$PID_FILE"
+    echo "S99rl_vision: started (watchdog pid=$wpid, log=$LOG)"
+}
+
+stop() {
+    rm -f "$PID_FILE"
+    if [ -f "$ROOT/stop.sh" ]; then
+        sh "$ROOT/stop.sh" >> "$LOG" 2>&1 || true
+    fi
+    echo "S99rl_vision: stopped"
+}
+
+status() {
+    wpid=''
+    [ -f "$PID_FILE" ] && wpid=$(cat "$PID_FILE" 2>/dev/null || :)
+    cpid=$(pidof camera 2>/dev/null || :)
+    echo "S99rl_vision: watchdog_pid=${wpid:-none} camera_pid=${cpid:-none} clock=$(devmem 0x030028c4 32 2>/dev/null || echo unknown)"
+    [ -n "$cpid" ]
+}
+
+case "${1:-}" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; sleep 1; start ;;
+    status)  status ;;
+    *)       echo "Usage: $0 {start|stop|restart|status}"; exit 2 ;;
+esac

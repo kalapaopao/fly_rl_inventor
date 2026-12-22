@@ -1,4 +1,5 @@
-# rl_vision / GC4653 板端调参配置（沿用 licheeRV-nano-greenTarget 风格）
+# rl_vision / GC4653 板端交互式调参配置（手动运行 sh start.sh 时读取）
+# 上电自启动服务（/etc/init.d/S99rl_vision）默认读取同目录下的 config_boot.yaml。
 # 修改后重新运行 sh start.sh 生效；sh start.sh --check-config 可校验配置。
 
 # ---- 曝光与增益（高速飞行防拖影 + 看清基地轮廓推荐配置）----
@@ -23,25 +24,30 @@ black_level_b: 256
 # false = 关闭 ISP 3D 时域降噪（TNR），彻底消除高速运动时的重影与涂抹感
 tnr_enable: false
 
-# ---- 网页预览与录像 ----
-jpeg_quality: 90
-# 网页预览帧率上限（10..60；默认 30fps 更顺滑，不影响板端 80fps 采集与录像）
-web_fps: 30
+# ---- 网页预览与零丢帧录像（为 128MB 内存与 SD 卡带宽留足余量）----
+# 75 = 单帧约 20~28KB，既能看清目标又将 SD 写入降至 ~0.65MB/s（有效范围 50..95）
+jpeg_quality: 75
+# 录像/编码抽帧步长：3 = 80/3 ≈ 26.7fps 连续完整录像（不影响 80fps 视觉识别与 50Hz RL 控制！）
+# 如需 40fps 可改为 2；默认 3 在内存带宽与防丢段完整性上余量最大
+record_stride: 3
+# 网页预览帧率上限（5..60；无浏览器连接时零内存拷贝）
+web_fps: 25
+# 手动运行默认时长（秒）；0 = 一直运行直到 Ctrl+C 或 sh stop.sh
 run_seconds: 120
-# true = 每次启动自动录制干净 80fps AVI 到 recordings/；false = 仅预览
+# true = 无需电控触发，启动后立即录像；false = 由 trigger_mode 电控触发控制录像
 record_enable: false
-# auto = 监听所有网卡（10.56.73.1 / 10.133.124.1 / Wi-Fi 均可访问 :8081）
+# auto = 监听 0.0.0.0:8081（USB 10.56.73.1 / Wi-Fi 均可直接访问）
 web_ip: auto
-# true = 开启硬件 JPEG 编码与 :8081 网页预览；false = 纯实战低功耗模式
+# true = 开启硬件 JPEG 编码（供触发录像预录缓冲与 :8081 网页预览）
 display_enable: true
-# false = 画面不画检测框（录 YOLO 训练集务必保持 false！）；true = 在网页/录像上画绿灯框
+# false = 画面不画检测框（保持原始干净视频）；true = 在画面上叠加绿灯检测框
 osd_enable: false
 
-# ---- 视觉识别与 YOLO 门控 ----
+# ---- 视觉识别与 YOLO 门控（全程 80fps 运行）----
 detect_enable: true
 detect_stride: 1
 crop_width: 1088
-# 未锁定时的全图粗扫步长（4=稳跑80fps 约3ms；2=更易捕获极远1~2px小点 但空帧约12ms）
+# 未锁定时的全图粗扫步长（4=稳跑80fps 约3ms）
 full_frame_stride: 4
 # YUV 绿色圆灯检测阈值（可在现场按光照微调）
 yuv_y_min: 45
@@ -58,20 +64,21 @@ cam_fy: 1022.2
 cam_cx: 643.8
 cam_cy: 382.8
 
-# ---- 强化学习策略推理（50Hz）----
+# ---- 强化学习策略推理（50Hz 常驻运行）----
 rl_enable: true
 rl_model: best_hier_v3.rlp
 
-# ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32）与黑匣子落盘 ----
+# ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32）与触发式黑匣子落盘 ----
 uart_enable: true
 uart_device: /dev/ttyS1
-# 推荐 460800（与电控一致即可，支持 115200 / 230400 / 460800 / 921600）
+# 与电控波特率一致即可（支持 115200 / 230400 / 460800 / 921600）
 uart_baud: 115200
 uart_rate_hz: 50
-# true = 自动把 100Hz STM32 遥测 + 50Hz 视觉/RL 指令落盘到 flight_logs/ 供仿真反演
+# true = 触发期间把 100Hz STM32 遥测 + 50Hz 视觉/RL + 视频帧时间戳同步落盘到 flight_logs/
 flight_log_enable: true
-# true = 启用电控触发模式（CMD 0x02 flags bit5 第1次上升沿开始录像+采数据，第2次停止并进入冷却期）
-# false = 手动模式（由 record_enable / --recording 直接控制）
+# true = 电控触发模式（识别与 RL 全程常驻；第1次触发开始录像+采数据，第2次触发或满 max_record_s 自动收尾保存）
 trigger_mode: true
-# 第 2 次触发停止后，多少秒内禁止再次触发（默认 5 秒；若需要 5 分钟请改为 300）
+# 单次触发最长录制秒数上限（防止第2次触发一直没来导致视频未封尾；默认 30 秒自动完整保存）
+max_record_s: 30
+# 停止录制后的防误触冷却秒数（默认 5 秒；若需要 5 分钟改为 300）
 trigger_cooldown_s: 5

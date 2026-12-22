@@ -3,10 +3,10 @@
 #include "rl_vision/types.hpp"
 #include "rl_vision/uart_v2_codec.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <string>
 #include <vector>
 
@@ -45,8 +45,12 @@ inline ImuSample mcu_payload_to_imu(const uart_v2::McuStatePayload& mcu) {
 }
 
 /// Non-blocking POSIX UART v2 transceiver for LicheeRV Nano (/dev/ttyS1 <-> STM32).
+/// Uses a fixed pre-allocated 256-frame RAM ring buffer (zero heap allocations during standby/flight)
+/// and per-frame trigger/impact edge detection so short pulses are never missed across batched reads.
 class UartV2Serial {
 public:
+    static constexpr size_t kPrerollCap = 256;  // ~2.56s @ 100Hz (~18 KB fixed static memory)
+
     ~UartV2Serial() { close_port(); }
 
     bool open_port(const std::string& dev, int baud) {
@@ -58,33 +62,39 @@ public:
         fd_ = ::open(dev.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (fd_ < 0) return false;
 
-        struct termios tio {};
-        if (tcgetattr(fd_, &tio) != 0) {
-            close_port();
-            return false;
-        }
-        cfmakeraw(&tio);
-        tio.c_cflag |= (CLOCAL | CREAD);
-        tio.c_cflag &= ~CRTSCTS;
-        tio.c_cc[VMIN] = 0;
-        tio.c_cc[VTIME] = 0;
+        if (::isatty(fd_) == 1) {
+            struct termios tio {};
+            if (tcgetattr(fd_, &tio) != 0) {
+                close_port();
+                return false;
+            }
+            cfmakeraw(&tio);
+            tio.c_cflag |= (CLOCAL | CREAD);
+            tio.c_cflag &= ~CRTSCTS;
+            tio.c_cc[VMIN] = 0;
+            tio.c_cc[VTIME] = 0;
 
-        speed_t spd = B115200;
-        switch (baud) {
-            case 115200: spd = B115200; break;
-            case 230400: spd = B230400; break;
-            case 460800: spd = B460800; break;
-            case 921600: spd = B921600; break;
-            default: spd = B115200; break;
+            speed_t spd = B115200;
+            switch (baud) {
+                case 115200: spd = B115200; break;
+                case 230400: spd = B230400; break;
+                case 460800: spd = B460800; break;
+                case 921600: spd = B921600; break;
+                default: spd = B115200; break;
+            }
+            cfsetispeed(&tio, spd);
+            cfsetospeed(&tio, spd);
+            if (tcsetattr(fd_, TCSANOW, &tio) != 0) {
+                close_port();
+                return false;
+            }
+            tcflush(fd_, TCIOFLUSH);
         }
-        cfsetispeed(&tio, spd);
-        cfsetospeed(&tio, spd);
-        if (tcsetattr(fd_, TCSANOW, &tio) != 0) {
-            close_port();
-            return false;
-        }
-        tcflush(fd_, TCIOFLUSH);
         parser_.reset();
+        preroll_head_ = 0;
+        preroll_count_ = 0;
+        pending_trig_edges_ = 0;
+        saw_impact_ = false;
         return true;
 #endif
     }
@@ -124,18 +134,19 @@ public:
             m.last_rx_age_us);
     }
 
-    /// Dump the 2.5s pre-trigger MCU ring buffer (~250 frames) into a newly opened CSV.
+    /// Dump the ~2.5s pre-trigger MCU ring buffer into a newly opened CSV.
     void flush_preroll_to_csv(FILE* fp) {
         if (!fp) return;
-        for (const auto& item : preroll_) {
-            write_mcu_csv_row(fp, item);
+        const size_t start = (preroll_head_ + kPrerollCap - preroll_count_) % kPrerollCap;
+        for (size_t i = 0; i < preroll_count_; ++i) {
+            write_mcu_csv_row(fp, preroll_[(start + i) % kPrerollCap]);
         }
-        preroll_.clear();
+        preroll_head_ = 0;
+        preroll_count_ = 0;
         std::fflush(fp);
     }
 
     /// Drain all currently buffered RX bytes and update latest STM32 CMD 0x02 / 0x04 states.
-    /// When `mcu_csv` is null (standby before trigger), buffers the last 250 frames (2.5s @ 100Hz) in RAM!
     int poll_rx(FILE* mcu_csv = nullptr, uint64_t nano_rx_us = 0) {
 #if !defined(__linux__)
         (void)mcu_csv; (void)nano_rx_us;
@@ -154,12 +165,21 @@ public:
                     if (uart_v2::decode_mcu(f.payload.data(), f.payload.size(), last_mcu_)) {
                         has_mcu_ = true;
                         ++rx_mcu_frames_;
+                        const bool trig_bit = ((last_mcu_.flags & 0x20u) != 0);
+                        if (trig_bit && !prev_trig_bit_) {
+                            ++pending_trig_edges_;
+                        }
+                        prev_trig_bit_ = trig_bit;
+                        if (last_mcu_.state == 2 || ((last_mcu_.flags & 0x08u) != 0)) {
+                            saw_impact_ = true;
+                        }
                         StampedMcuFrame item{nano_rx_us, f.seq, last_mcu_};
                         if (mcu_csv) {
                             write_mcu_csv_row(mcu_csv, item);
                         } else {
-                            if (preroll_.size() >= 250) preroll_.pop_front();
-                            preroll_.push_back(item);
+                            preroll_[preroll_head_] = item;
+                            preroll_head_ = (preroll_head_ + 1) % kPrerollCap;
+                            if (preroll_count_ < kPrerollCap) ++preroll_count_;
                         }
                     }
                 } else if (f.cmd == uart_v2::kCmdServoAck) {
@@ -172,6 +192,20 @@ public:
         return total_frames;
 #endif
     }
+
+    unsigned consume_trigger_edges() {
+        const unsigned e = pending_trig_edges_;
+        pending_trig_edges_ = 0;
+        return e;
+    }
+
+    bool consume_impact_seen() {
+        const bool s = saw_impact_;
+        saw_impact_ = false;
+        return s;
+    }
+
+    void clear_impact_seen() { saw_impact_ = false; }
 
     bool send_frame(const std::vector<uint8_t>& bytes) {
 #if !defined(__linux__)
@@ -202,13 +236,18 @@ private:
     int fd_ = -1;
     uart_v2::FrameParser parser_;
     bool has_mcu_ = false;
+    bool prev_trig_bit_ = false;
+    unsigned pending_trig_edges_ = 0;
+    bool saw_impact_ = false;
     uart_v2::McuStatePayload last_mcu_{};
     uart_v2::ServoAckPayload last_ack_{};
     uint64_t tx_frames_ = 0;
     uint64_t tx_errors_ = 0;
     uint64_t rx_mcu_frames_ = 0;
     uint64_t rx_ack_frames_ = 0;
-    std::deque<StampedMcuFrame> preroll_;
+    std::array<StampedMcuFrame, kPrerollCap> preroll_{};
+    size_t preroll_head_ = 0;
+    size_t preroll_count_ = 0;
 };
 
 } // namespace rl_vision

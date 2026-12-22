@@ -1,0 +1,60 @@
+# rl_vision / GC4653 上电自启动专用配置（由 /etc/init.d/S99rl_vision 自动加载）
+# 策略：上电即常驻运行 80fps 视觉识别 + 50Hz RL 策略 + UART 通信（run_seconds: 0）；
+#       平时零 SD 卡写入，仅在固定内存环中保留 1.5s 视频预录与 2.5s 遥测预录；
+#       随电控 CMD 0x02 flags bit5 第 1 次触发开始完整录像+采数据，第 2 次触发（或撞击后 2s / 最长 30s）自动封尾落盘。
+
+exposure_mode: manual
+manual_exposure_us: 2500
+manual_analog_gain_x1024: 2048
+manual_digital_gain_x1024: 1024
+manual_isp_gain_x1024: 1024
+
+auto_exposure_max_us: 0
+auto_analog_gain_max_x1024: 0
+auto_digital_gain_max_x1024: 0
+auto_isp_gain_max_x1024: 0
+
+black_level_mode: manual
+black_level_r: 256
+black_level_gr: 256
+black_level_gb: 256
+black_level_b: 256
+tnr_enable: false
+
+# 内存与落盘完整性优先：Q75 + 3抽1（~26.7fps 连续无丢段视频，仅 ~0.65MB/s 顺序写盘）
+jpeg_quality: 75
+record_stride: 3
+web_fps: 25
+run_seconds: 0
+record_enable: false
+web_ip: auto
+display_enable: true
+osd_enable: false
+
+detect_enable: true
+detect_stride: 1
+crop_width: 1088
+full_frame_stride: 4
+yuv_y_min: 45
+yuv_u_max: 115
+yuv_v_max: 112
+yuv_chroma_excess_min: 28
+white_core_fusion: true
+yolo_gate_enable: false
+
+cam_fx: 1023.2
+cam_fy: 1022.2
+cam_cx: 643.8
+cam_cy: 382.8
+
+rl_enable: true
+rl_model: best_hier_v3.rlp
+
+uart_enable: true
+uart_device: /dev/ttyS1
+uart_baud: 115200
+uart_rate_hz: 50
+flight_log_enable: true
+trigger_mode: true
+max_record_s: 30
+trigger_cooldown_s: 5

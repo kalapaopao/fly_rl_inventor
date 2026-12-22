@@ -1,27 +1,30 @@
-// Unified LicheeRV Nano (SG2002) 80fps GC4653 Camera + RL Vision + RL Policy + UART v2.
-// Built directly on the verified 79.95fps VI + threaded hardware VENC + HTTP :8081 + MJPEG AVI
-// architecture of licheeRV-nano-greenTarget, upgraded with:
-//   - rl_vision::RlVisionFrontend (NV12 zero-copy traditional green beacon + 2D Kalman + v3 features)
-//   - Reserved rl_vision::YoloGate hook (yolo_gate_enable in config.yaml, default false)
-//   - rl_vision::RlPolicyRunner (50Hz Stage 1+2 Hierarchical RL policy, best_hier_v3.rlp)
-//   - rl_vision::UartV2Serial (/dev/ttyS1 bidirectional CMD 0x01/0x02/0x03/0x04)
-//   - Clean osd_enable switch in config.yaml (false = zero boxes burned into dataset recordings)
+// Unified LicheeRV Nano (SG2002) 80fps GC4653 Camera + RL Vision + RL Policy + UART v2.1.
+// Engineered for 128MB Linux RAM budget & gap-free blackbox flight recording:
+//   - Full 80fps VI capture -> zero-copy NV12 GreenBeaconDetector + 2D Kalman + RlVisionFrontend
+//   - 50Hz Stage 1+2 Hierarchical RL policy (best_hier_v3.rlp) + 100Hz/50Hz UART v2.1
+//   - Configurable record_stride (default 3 -> 26.7fps) + Q75 hardware JPEG (~0.65 MB/s SD write)
+//   - Pre-allocated fixed 96-slot RAM JPEG ring (~4.5 MB fixed RAM, zero heap allocs in flight,
+//     1.5s video pre-roll + 3.6s SD stall elasticity) + dedicated background disk_writer_worker
+//   - Zero blocking disk syscalls (no fsync/fseek) on the real-time 80fps/50Hz control thread
+//   - Automatic power-loss unfinalized AVI self-repair on boot
 
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <mutex>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -92,16 +95,22 @@ bool env_flag(const char* name, bool fallback, bool& out) {
 }
 
 std::atomic<int> running(1);
+std::atomic<int> g_http_clients(0);
 std::mutex jpeg_mutex;
 std::vector<unsigned char> latest;
 unsigned long generation = 0;
 
 std::mutex input_mutex;
 VIDEO_FRAME_INFO_S pending{};
+unsigned long pending_vi_id = 0;
+uint64_t pending_nano_us = 0;
 bool has_pending = false;
 
 std::atomic<unsigned long> encoded(0), errors(0);
-std::atomic<unsigned long> network_sent(0), network_bytes(0), preview_replaced(0);
+std::atomic<unsigned long> network_sent(0), network_bytes(0), venc_busy_drops(0);
+std::atomic<unsigned long> avi_written(0), avi_ring_drops(0), avi_max_q(0);
+std::atomic<int> recording_failed(0);
+
 bool recording_enabled = false;
 bool g_display_on = true;
 bool g_osd_on = false;
@@ -109,17 +118,116 @@ bool g_detect_on = true;
 bool g_rl_on = true;
 bool g_yolo_gate_on = false;
 bool g_tnr_on = false;
-unsigned g_web_fps = 30;
+unsigned g_web_fps = 25;
 unsigned g_detect_stride = 1;
+unsigned g_record_stride = 3;
 unsigned g_crop_width = 1088;
-std::string recording_dir;
-std::atomic<int> recording_failed(0);
-std::mutex avi_mutex;
-std::atomic<bool> avi_active(false);
-AviMjpegWriter avi;
 
-void stop_sig(int) { running = 0; }
+// ---- Fixed-Memory Pre-Allocated JPEG Ring Pool (~4.5 MB fixed RAM, 0 flight mallocs) ----
+constexpr size_t kRingSlots = 96;              // 3.6s @ 26.7fps (2.4s @ 40fps)
+constexpr size_t kSlotReserveBytes = 48 * 1024;
+constexpr size_t kSlotShrinkThresh = 96 * 1024;
+constexpr size_t kSlotMaxBytes = 512 * 1024;
+constexpr uint64_t kVideoPrerollFrames = 40;   // ~1.5s pre-trigger video kept in RAM
+
+struct JpegSlot {
+    std::vector<unsigned char> data;
+    unsigned long vi_frame_id = 0;
+    uint64_t nano_us = 0;
+    uint64_t pts_us = 0;
+};
+
+std::array<JpegSlot, kRingSlots> g_ring;
+std::mutex ring_mtx;
+std::condition_variable ring_cv;
+std::condition_variable ring_done_cv;
+uint64_t ring_read_seq = 0;
+uint64_t ring_write_seq = 0;
+bool writer_active = false;
+bool writer_closing = false;
+bool writer_force_sync = false;
+uint64_t writer_stop_seq = 0;
+std::string writer_dir;
+double writer_nominal_fps = 26.667;
+int writer_mcu_sync_fd = -1;
+int writer_vis_sync_fd = -1;
+
+// Fixed-size pre-allocated 2.5s Vision/RL CSV pre-roll (128 * 384B = 48 KB static RAM, 0 heap allocs)
+struct VisPrerollRing {
+    static constexpr size_t kCap = 128;
+    static constexpr size_t kRowMax = 384;
+    char rows[kCap][kRowMax]{};
+    uint16_t lens[kCap]{};
+    size_t head = 0;
+    size_t count = 0;
+
+    void push(const char* s, size_t n) {
+        if (n >= kRowMax) n = kRowMax - 1;
+        memcpy(rows[head], s, n);
+        rows[head][n] = '\0';
+        lens[head] = static_cast<uint16_t>(n);
+        head = (head + 1) % kCap;
+        if (count < kCap) ++count;
+    }
+
+    void flush_to(FILE* fp) {
+        if (!fp) return;
+        const size_t start = (head + kCap - count) % kCap;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t idx = (start + i) % kCap;
+            fwrite(rows[idx], 1, lens[idx], fp);
+        }
+        head = 0;
+        count = 0;
+        fflush(fp);
+    }
+};
+VisPrerollRing g_vis_preroll;
+
+void stop_sig(int) { running = 0; ring_cv.notify_all(); }
 double now_s() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+bool has_enough_disk_space(const char* path, uint64_t min_free_mb = 128) {
+    struct statvfs vfs{};
+    if (statvfs(path, &vfs) != 0) return true;
+    const uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+    return free_bytes >= (min_free_mb * 1024ULL * 1024ULL);
+}
+
+// Persistent collision-proof flight session directory (safe across cold boots with no RTC battery!)
+std::string make_unique_session_dir(const char* root_dir, const char* prefix) {
+    mkdir(root_dir, 0755);
+    const std::string seq_file = std::string(root_dir) + "/.next_flight_id";
+    unsigned seq = 1;
+    if (FILE* rf = fopen(seq_file.c_str(), "r")) {
+        if (fscanf(rf, "%u", &seq) != 1 || seq == 0) seq = 1;
+        fclose(rf);
+    }
+    char ts_buf[32] = {};
+    const time_t now_t = time(nullptr);
+    struct tm tmv{};
+    localtime_r(&now_t, &tmv);
+    strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
+
+    std::string dir;
+    for (unsigned attempt = 0; attempt < 10000; ++attempt) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s_%04u_%s", prefix, seq + attempt, ts_buf);
+        dir = std::string(root_dir) + "/" + buf;
+        if (access(dir.c_str(), F_OK) != 0) {
+            seq = seq + attempt + 1;
+            break;
+        }
+    }
+    if (FILE* wf = fopen(seq_file.c_str(), "w")) {
+        fprintf(wf, "%u\n", seq);
+        fflush(wf);
+        fdatasync(fileno(wf));
+        fclose(wf);
+    }
+    mkdir(dir.c_str(), 0755);
+    return dir;
+}
 
 bool sendall(int fd, const void* ptr, size_t n) {
     const char* p = static_cast<const char*>(ptr);
@@ -133,6 +241,11 @@ bool sendall(int fd, const void* ptr, size_t n) {
 }
 
 void http_client(int fd) {
+    struct ClientGuard {
+        ClientGuard() { g_http_clients.fetch_add(1, std::memory_order_relaxed); }
+        ~ClientGuard() { g_http_clients.fetch_sub(1, std::memory_order_relaxed); }
+    } client_guard;
+
     timeval timeout{1, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -148,9 +261,9 @@ void http_client(int fd) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LicheeRV Nano | GC4653 RL Vision</title>
 <style>body{margin:0;background:#111923;color:#eef5ff;font:16px sans-serif}main{max-width:1280px;margin:auto;padding:16px}h2{font-size:20px}img{width:100%;height:auto;background:#000}small{color:#aebeca}</style>
-<main><h2>GC4653 · 1280 × 720 · 80 FPS (RL Vision)</h2>
+<main><h2>GC4653 · 1280 × 720 · 80 FPS Vision / RL Flight Recorder</h2>
 <img src="/live.mjpg" alt="摄像头实时画面">
-<p><small>参数由 config.yaml 控制（osd_enable / record_enable / rl_enable / yolo_gate_enable）。单帧抓拍：<a href="/snapshot.jpg" style="color:#6cf">/snapshot.jpg</a></small></p></main></html>)PAGE";
+<p><small>参数由 config.yaml / config_boot.yaml 控制（无客户端连接时零内存拷贝）。单帧抓拍：<a href="/snapshot.jpg" style="color:#6cf">/snapshot.jpg</a></small></p></main></html>)PAGE";
         const char header[] = "HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         sendall(fd, header, sizeof(header) - 1);
         sendall(fd, page, sizeof(page) - 1);
@@ -162,9 +275,17 @@ void http_client(int fd) {
         if (!sendall(fd, hdr, sizeof(hdr) - 1)) { close(fd); return; }
     }
     unsigned long seen = 0;
+    std::vector<unsigned char> jpg;
+    jpg.reserve(kSlotReserveBytes);
     while (running) {
-        std::vector<unsigned char> jpg;
-        { std::lock_guard<std::mutex> guard(jpeg_mutex); if (generation != seen) { seen = generation; jpg = latest; } }
+        jpg.clear();
+        {
+            std::lock_guard<std::mutex> guard(jpeg_mutex);
+            if (generation != seen && !latest.empty()) {
+                seen = generation;
+                jpg.assign(latest.begin(), latest.end());
+            }
+        }
         if (jpg.empty()) { usleep(5000); continue; }
         char hdr[256];
         int count = snprintf(hdr, sizeof(hdr), snapshot
@@ -175,8 +296,8 @@ void http_client(int fd) {
         network_bytes += jpg.size();
         if (snapshot) break;
         if (!sendall(fd, "\r\n", 2)) break;
-        const unsigned sleep_us = (g_web_fps > 0) ? (1000000u / g_web_fps) : 33333u;
-        usleep(sleep_us); // Configurable web preview FPS; hardware VENC + AVI runs independently at full 80fps
+        const unsigned sleep_us = (g_web_fps > 0) ? (1000000u / g_web_fps) : 40000u;
+        usleep(sleep_us);
     }
     close(fd);
 }
@@ -210,12 +331,190 @@ void http_server(int server) {
     for (auto& s : slots) if (s.worker.joinable()) s.worker.join();
 }
 
+// Dedicated background SD-card writer thread: drains pre-allocated RAM JPEG ring sequentially
+// to MJPEG AVI + video_frames.csv and handles periodic fdatasync + page-cache eviction.
+void disk_writer_worker() {
+    AviMjpegWriter avi;
+    FILE* frame_csv = nullptr;
+    std::string active_dir;
+    int mcu_sync_fd = -1;
+    int vis_sync_fd = -1;
+    unsigned sync_counter = 0;
+
+    auto close_active_files = [&]() {
+        if (!active_dir.empty()) {
+            if (!avi.finish()) recording_failed = 1;
+            avi = AviMjpegWriter{};
+            active_dir.clear();
+        }
+        if (frame_csv) {
+            fflush(frame_csv);
+            fdatasync(fileno(frame_csv));
+            fclose(frame_csv);
+            frame_csv = nullptr;
+        }
+        if (mcu_sync_fd >= 0) { fdatasync(mcu_sync_fd); close(mcu_sync_fd); mcu_sync_fd = -1; }
+        if (vis_sync_fd >= 0) { fdatasync(vis_sync_fd); close(vis_sync_fd); vis_sync_fd = -1; }
+        sync_counter = 0;
+    };
+
+    while (true) {
+        uint64_t rseq = 0;
+        uint64_t qdepth = 0;
+        bool do_write = false;
+        bool do_close = false;
+        bool do_force_sync = false;
+        std::string target_dir;
+        double nom_fps = 26.667;
+
+        {
+            std::unique_lock<std::mutex> lk(ring_mtx);
+            ring_cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                if (!running && !writer_active) return true;
+                if (!writer_active) return false;
+                if (writer_force_sync) return true;
+                if (writer_closing) return true;
+                return ring_read_seq < ring_write_seq;
+            });
+
+            if (!writer_active) {
+                if (!running) break;
+                continue;
+            }
+
+            if (active_dir.empty()) {
+                target_dir = writer_dir;
+                nom_fps = writer_nominal_fps;
+                mcu_sync_fd = writer_mcu_sync_fd;
+                vis_sync_fd = writer_vis_sync_fd;
+                writer_mcu_sync_fd = -1;
+                writer_vis_sync_fd = -1;
+            }
+
+            if (writer_force_sync) {
+                do_force_sync = true;
+                writer_force_sync = false;
+            }
+
+            const uint64_t limit_seq = writer_closing ? writer_stop_seq : ring_write_seq;
+            if (ring_read_seq < limit_seq) {
+                rseq = ring_read_seq;
+                qdepth = ring_write_seq - ring_read_seq;
+                do_write = true;
+            } else if (writer_closing) {
+                do_close = true;
+            } else if (!running) {
+                // Emergency process shutdown while session open: drain up to current write_seq
+                writer_closing = true;
+                writer_stop_seq = ring_write_seq;
+                if (ring_read_seq < writer_stop_seq) {
+                    rseq = ring_read_seq;
+                    qdepth = ring_write_seq - ring_read_seq;
+                    do_write = true;
+                } else {
+                    do_close = true;
+                }
+            }
+        }
+
+        if (!target_dir.empty() && active_dir.empty()) {
+            active_dir = target_dir;
+            avi = AviMjpegWriter{};
+            avi.set_nominal_fps(nom_fps);
+            frame_csv = fopen((active_dir + "/video_frames.csv").c_str(), "w");
+            if (frame_csv) {
+                setvbuf(frame_csv, nullptr, _IOFBF, 16384);
+                fputs("avi_idx,vi_frame_id,nano_us,pts_us,jpeg_bytes,ring_depth\n", frame_csv);
+            }
+        }
+
+        if (do_write) {
+            unsigned long cur_max = avi_max_q.load(std::memory_order_relaxed);
+            while (qdepth > cur_max && !avi_max_q.compare_exchange_weak(cur_max, static_cast<unsigned long>(qdepth))) {}
+
+            JpegSlot& slot = g_ring[rseq % kRingSlots];
+            const size_t avi_idx = avi.frames_written();
+            if (!active_dir.empty() && !slot.data.empty()) {
+                if (!avi.write(active_dir, slot.data.data(), slot.data.size(), slot.pts_us)) {
+                    recording_failed = 1;
+                } else {
+                    avi_written.fetch_add(1, std::memory_order_relaxed);
+                    if (frame_csv) {
+                        fprintf(frame_csv, "%zu,%lu,%llu,%llu,%zu,%llu\n",
+                                avi_idx, slot.vi_frame_id,
+                                static_cast<unsigned long long>(slot.nano_us),
+                                static_cast<unsigned long long>(slot.pts_us),
+                                slot.data.size(),
+                                static_cast<unsigned long long>(qdepth));
+                    }
+                }
+            }
+            // Prevent permanent capacity creep if a single bright frame exceeded 96KB
+            slot.data.clear();
+            if (slot.data.capacity() > kSlotShrinkThresh) {
+                std::vector<unsigned char> fresh;
+                fresh.reserve(kSlotReserveBytes);
+                slot.data.swap(fresh);
+            }
+
+            if (++sync_counter >= 15) {
+                sync_counter = 0;
+                if (frame_csv) { fflush(frame_csv); fdatasync(fileno(frame_csv)); }
+                if (mcu_sync_fd >= 0) fdatasync(mcu_sync_fd);
+                if (vis_sync_fd >= 0) fdatasync(vis_sync_fd);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(ring_mtx);
+                ++ring_read_seq;
+            }
+        }
+
+        if (do_force_sync) {
+            avi.flush_now();
+            if (frame_csv) { fflush(frame_csv); fdatasync(fileno(frame_csv)); }
+            if (mcu_sync_fd >= 0) fdatasync(mcu_sync_fd);
+            if (vis_sync_fd >= 0) fdatasync(vis_sync_fd);
+        }
+
+        if (do_close) {
+            close_active_files();
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            if (ring_write_seq - ring_read_seq > kVideoPrerollFrames) {
+                ring_read_seq = ring_write_seq - kVideoPrerollFrames;
+            }
+            writer_active = false;
+            writer_closing = false;
+            writer_dir.clear();
+            ring_done_cv.notify_all();
+            if (!running) break;
+        }
+    }
+
+    close_active_files();
+}
+
 void encoder_worker() {
+    std::vector<unsigned char> enc_buf;
+    enc_buf.reserve(kSlotReserveBytes);
+
     while (running) {
         VIDEO_FRAME_INFO_S frame{};
+        unsigned long vi_id = 0;
+        uint64_t nano_us = 0;
         bool got = false;
-        { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { frame = pending; has_pending = false; got = true; } }
+        {
+            std::lock_guard<std::mutex> guard(input_mutex);
+            if (has_pending) {
+                frame = pending;
+                vi_id = pending_vi_id;
+                nano_us = pending_nano_us;
+                has_pending = false;
+                got = true;
+            }
+        }
         if (!got) { usleep(1000); continue; }
+
         VENC_RECV_PIC_PARAM_S receive{};
         receive.s32RecvPicNum = 1;
         int e = CVI_VENC_StartRecvFrame(0, &receive);
@@ -227,26 +526,55 @@ void encoder_worker() {
             stream.u32PackCount = 64;
             e = CVI_VENC_GetStream(0, &stream, 1000);
             if (!e) {
-                std::vector<unsigned char> jpg;
+                enc_buf.clear();
                 for (unsigned i = 0; i < stream.u32PackCount; ++i) {
                     const auto& p = packets[i];
                     if (p.pu8Addr && p.u32Len >= p.u32Offset) {
-                        jpg.insert(jpg.end(), p.pu8Addr + p.u32Offset, p.pu8Addr + p.u32Len);
+                        const size_t chunk = static_cast<size_t>(p.u32Len - p.u32Offset);
+                        if (enc_buf.size() + chunk <= kSlotMaxBytes) {
+                            enc_buf.insert(enc_buf.end(), p.pu8Addr + p.u32Offset, p.pu8Addr + p.u32Len);
+                        }
                     }
                 }
                 CVI_VENC_ReleaseStream(0, &stream);
-                if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) {
+                if (enc_buf.size() < 4 || enc_buf[0] != 0xFF || enc_buf[1] != 0xD8) {
                     e = -1;
                 } else {
-                    if (avi_active.load(std::memory_order_relaxed)) {
-                        std::lock_guard<std::mutex> lk(avi_mutex);
-                        if (avi_active.load(std::memory_order_relaxed) &&
-                            !avi.write(recording_dir, jpg.data(), jpg.size(), frame.stVFrame.u64PTS)) {
-                            recording_failed = 1;
-                            avi_active.store(false, std::memory_order_relaxed);
+                    // Zero-copy idle web preview: only copy to HTTP buffer when a browser is actually connected
+                    if (g_display_on && g_http_clients.load(std::memory_order_relaxed) > 0) {
+                        std::lock_guard<std::mutex> guard(jpeg_mutex);
+                        latest.assign(enc_buf.begin(), enc_buf.end());
+                        ++generation;
+                    }
+
+                    // Push into fixed 96-slot RAM ring via O(1) vector swap (zero memcpy, zero SD wait)
+                    bool notify_disk = false;
+                    {
+                        std::lock_guard<std::mutex> lk(ring_mtx);
+                        if (!writer_active) {
+                            if (ring_write_seq - ring_read_seq >= kVideoPrerollFrames) {
+                                ring_read_seq = ring_write_seq - (kVideoPrerollFrames - 1);
+                            }
+                            JpegSlot& slot = g_ring[ring_write_seq % kRingSlots];
+                            slot.data.swap(enc_buf);
+                            slot.vi_frame_id = vi_id;
+                            slot.nano_us = nano_us;
+                            slot.pts_us = frame.stVFrame.u64PTS;
+                            ++ring_write_seq;
+                        } else if (ring_write_seq - ring_read_seq < kRingSlots) {
+                            JpegSlot& slot = g_ring[ring_write_seq % kRingSlots];
+                            slot.data.swap(enc_buf);
+                            slot.vi_frame_id = vi_id;
+                            slot.nano_us = nano_us;
+                            slot.pts_us = frame.stVFrame.u64PTS;
+                            ++ring_write_seq;
+                            notify_disk = true;
+                        } else {
+                            avi_ring_drops.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
-                    { std::lock_guard<std::mutex> guard(jpeg_mutex); latest.swap(jpg); ++generation; }
+                    if (notify_disk) ring_cv.notify_one();
+                    if (enc_buf.capacity() < kSlotReserveBytes) enc_buf.reserve(kSlotReserveBytes);
                     ++encoded;
                 }
             }
@@ -266,13 +594,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Usage: %s <web_ip> <record_dir> <fps_mode> [--recording-internal]\n", argv[0]);
         return 2;
     }
+    std::string cli_record_dir = argv[2];
     if (argc == 5) {
         if (strcmp(argv[4], "--recording-internal") != 0) return 2;
         recording_enabled = true;
-        recording_dir = argv[2];
     }
 
-    // Parse environment variables populated by start.sh from config.yaml
+    // Parse environment variables populated by start.sh from config.yaml / config_boot.yaml
     unsigned full_frame_stride = 4, yuv_y_min = 45, yuv_u_max = 115, yuv_v_max = 112, yuv_chroma_excess_min = 28;
     bool white_core_fusion = true;
     if (!env_flag("DISPLAY_ENABLE", true, g_display_on) ||
@@ -282,8 +610,9 @@ int main(int argc, char** argv) {
         !env_flag("YOLO_GATE_ENABLE", false, g_yolo_gate_on) ||
         !env_flag("TNR_ENABLE", false, g_tnr_on) ||
         !env_flag("WHITE_CORE_FUSION", true, white_core_fusion) ||
-        !env_u32("WEB_FPS", 30, 5, 60, g_web_fps) ||
+        !env_u32("WEB_FPS", 25, 5, 60, g_web_fps) ||
         !env_u32("DETECT_STRIDE", 1, 1, 10, g_detect_stride) ||
+        !env_u32("RECORD_STRIDE", 3, 1, 10, g_record_stride) ||
         !env_u32("CROP_WIDTH", 1088, 64, 1280, g_crop_width) ||
         !env_u32("FULL_FRAME_STRIDE", 4, 1, 8, full_frame_stride) ||
         !env_u32("YUV_Y_MIN", 45, 0, 255, yuv_y_min) ||
@@ -307,23 +636,24 @@ int main(int argc, char** argv) {
     bool flight_log_enable = true;
     bool trigger_mode = true;
     unsigned trigger_cooldown_s = 5;
+    unsigned max_record_s = 30;
     unsigned uart_baud = 115200, uart_rate_hz = 50;
     const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
     const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
     const char* flight_log_root = getenv("FLIGHT_LOG_ROOT") ? getenv("FLIGHT_LOG_ROOT") : "/root/rl_vision_deploy/flight_logs";
+    const char* trigger_file = getenv("TRIGGER_FILE") ? getenv("TRIGGER_FILE") : "/tmp/rl_vision_trigger";
     if (!env_flag("UART_ENABLE", true, uart_enable) ||
         !env_flag("FLIGHT_LOG_ENABLE", true, flight_log_enable) ||
         !env_flag("TRIGGER_MODE", true, trigger_mode) ||
         !env_u32("TRIGGER_COOLDOWN_S", 5, 0, 3600, trigger_cooldown_s) ||
+        !env_u32("MAX_RECORD_S", 30, 3, 600, max_record_s) ||
         !env_u32("UART_BAUD", 115200, 9600, 4000000, uart_baud) ||
         !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
         fprintf(stderr, "Invalid UART env parameter\n");
         return 2;
     }
-    // Manual --recording CLI flag overrides trigger standby so manual dataset capture still works immediately
     if (recording_enabled) {
         trigger_mode = false;
-        avi_active.store(true, std::memory_order_relaxed);
     }
 
     const char* exposure_mode = getenv("RECORD80_EXPOSURE_MODE") ? getenv("RECORD80_EXPOSURE_MODE") : "manual";
@@ -335,13 +665,13 @@ int main(int argc, char** argv) {
         !env_u32("RECORD80_BLC_GR", 256, 0, 4095, blc_gr) ||
         !env_u32("RECORD80_BLC_GB", 256, 0, 4095, blc_gb) ||
         !env_u32("RECORD80_BLC_B", 256, 0, 4095, blc_b) ||
-        !env_u32("RECORD80_JPEG_QUALITY", 90, 75, 95, quality) ||
+        !env_u32("RECORD80_JPEG_QUALITY", 75, 50, 95, quality) ||
         !env_u32("RECORD80_AUTO_EXP_MAX_US", 0, 0, 10000, auto_exp) ||
         !env_u32("RECORD80_AUTO_AGAIN_MAX", 0, 0, 16384, auto_again) ||
         !env_u32("RECORD80_AUTO_DGAIN_MAX", 0, 0, 4096, auto_dgain) ||
         !env_u32("RECORD80_AUTO_ISPGAIN_MAX", 0, 0, 4096, auto_ispgain) ||
-        !env_u32("RECORD80_MANUAL_EXP_US", 3000, 100, 10000, manual_exp) ||
-        !env_u32("RECORD80_MANUAL_AGAIN", 1024, 1024, 16384, manual_again) ||
+        !env_u32("RECORD80_MANUAL_EXP_US", 2500, 100, 10000, manual_exp) ||
+        !env_u32("RECORD80_MANUAL_AGAIN", 2048, 1024, 16384, manual_again) ||
         !env_u32("RECORD80_MANUAL_DGAIN", 1024, 1024, 4096, manual_dgain) ||
         !env_u32("RECORD80_MANUAL_ISPGAIN", 1024, 1024, 4096, manual_ispgain)) {
         fprintf(stderr, "Invalid RECORD80 tuning value\n");
@@ -350,6 +680,20 @@ int main(int argc, char** argv) {
 
     setvbuf(stdout, nullptr, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
+
+    // Pre-allocate fixed RAM JPEG ring upfront (~4.5 MB total) so 0 heap allocations occur in flight
+    for (auto& slot : g_ring) {
+        slot.data.reserve(kSlotReserveBytes);
+    }
+    latest.reserve(kSlotReserveBytes * 2);
+
+    const double nominal_rec_fps = 80.0 / static_cast<double>(g_record_stride);
+
+    // Auto-repair any unfinalized AVI left on SD card by a hard mid-flight battery disconnect
+    AviMjpegWriter::repair_directory_tree(flight_log_root, nominal_rec_fps);
+    if (!cli_record_dir.empty() && cli_record_dir != "/tmp") {
+        AviMjpegWriter::repair_directory_tree(cli_record_dir, nominal_rec_fps);
+    }
 
     // 1. Load RL Policy if enabled
     rl_vision::RlPolicyRunner policy;
@@ -389,7 +733,7 @@ int main(int argc, char** argv) {
     }
     rl_vision::RlVisionFrontend vision(vcfg);
 
-    // 3. Open UART v2.1 serial port & optional blackbox CSV logs
+    // 3. Open UART v2.1 serial port
     rl_vision::UartV2Serial uart;
     if (uart_enable) {
         if (!uart.open_port(uart_dev, static_cast<int>(uart_baud))) {
@@ -401,12 +745,14 @@ int main(int argc, char** argv) {
 
     FILE* mcu_csv = nullptr;
     FILE* vis_csv = nullptr;
+    std::vector<char> mcu_io_buf(32768);
+    std::vector<char> vis_io_buf(32768);
     bool session_active = false;
-    bool prev_trig_bit = false;
     double cooldown_until_s = -1.0;
+    double last_trigger_edge_s = -10.0;
     double session_start_s = 0.0;
     double impact_stop_at_s = -1.0;
-    std::deque<std::string> vis_preroll;
+    constexpr double kTriggerDebounceS = 0.25;  // 250ms debounce protects against launch switch bounce
 
     static const char* kMcuHeader =
         "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,"
@@ -416,74 +762,91 @@ int main(int argc, char** argv) {
         "dx,dy,vdx,vdy,r_norm,age_norm,t_air_norm,drag_ema,lam_dot_x,lam_dot_y,vis_r_dot,plate_dx,plate_dy,"
         "outer_x,outer_y,act_p,act_y,act_r,act_w,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n";
 
-    auto start_flight_session = [&](double t_now) {
+    auto start_recording_session = [&](double t_now, const char* prefix, const std::string& fixed_dir = "") {
         mkdir(flight_log_root, 0755);
-        char ts_buf[32] = {};
-        const time_t now_t = time(nullptr);
-        struct tm tmv {};
-        localtime_r(&now_t, &tmv);
-        strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
-        const std::string log_dir = std::string(flight_log_root) + "/flight_" + ts_buf + "_" + std::to_string(static_cast<long>(getpid()));
+        const char* check_dir = fixed_dir.empty() ? flight_log_root : fixed_dir.c_str();
+        if (!has_enough_disk_space(check_dir, 128)) {
+            fprintf(stderr, "DISK_LOW_SPACE_ABORT path=%s (<128MB free)\n", check_dir);
+            return;
+        }
+        // Wait at most 200ms if a previous session's idx1 finalize is still completing in background
+        {
+            std::unique_lock<std::mutex> lk(ring_mtx);
+            ring_done_cv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return !writer_active; });
+            if (writer_active) {
+                fprintf(stderr, "WRITER_BUSY_SKIP\n");
+                return;
+            }
+        }
+
+        const std::string log_dir = fixed_dir.empty() ? make_unique_session_dir(flight_log_root, prefix) : fixed_dir;
         mkdir(log_dir.c_str(), 0755);
+
+        int dup_mcu = -1, dup_vis = -1;
         if (flight_log_enable) {
             mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
             vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
             if (mcu_csv) {
+                setvbuf(mcu_csv, mcu_io_buf.data(), _IOFBF, mcu_io_buf.size());
                 fputs(kMcuHeader, mcu_csv);
                 uart.flush_preroll_to_csv(mcu_csv);
+                dup_mcu = dup(fileno(mcu_csv));
             }
             if (vis_csv) {
+                setvbuf(vis_csv, vis_io_buf.data(), _IOFBF, vis_io_buf.size());
                 fputs(kVisHeader, vis_csv);
-                for (const auto& row : vis_preroll) fputs(row.c_str(), vis_csv);
-                vis_preroll.clear();
-                fflush(vis_csv);
+                g_vis_preroll.flush_to(vis_csv);
+                dup_vis = dup(fileno(vis_csv));
             }
         }
+
+        uint64_t preroll_frames = 0;
         {
-            std::lock_guard<std::mutex> lk(avi_mutex);
-            avi = AviMjpegWriter{};
-            recording_dir = log_dir;
-            avi_active.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            preroll_frames = ring_write_seq - ring_read_seq;
+            writer_dir = log_dir;
+            writer_nominal_fps = nominal_rec_fps;
+            writer_mcu_sync_fd = dup_mcu;
+            writer_vis_sync_fd = dup_vis;
+            writer_closing = false;
+            writer_force_sync = false;
+            writer_active = true;
         }
+        ring_cv.notify_one();
+
+        uart.clear_impact_seen();
         session_active = true;
         session_start_s = t_now;
         impact_stop_at_s = -1.0;
-        printf("TRIGGER_START dir=%s (flushed 2.5s pre-roll)\n", log_dir.c_str());
+        printf("TRIGGER_START dir=%s video_preroll=%llu rec_fps=%.2f max_s=%u\n",
+               log_dir.c_str(), static_cast<unsigned long long>(preroll_frames),
+               nominal_rec_fps, max_record_s);
     };
 
-    auto stop_flight_session = [&](double t_now, const char* reason) {
-        avi_active.store(false, std::memory_order_relaxed);
+    auto stop_recording_session = [&](double t_now, const char* reason) {
+        if (!session_active) return;
+        if (mcu_csv) { fflush(mcu_csv); fclose(mcu_csv); mcu_csv = nullptr; }
+        if (vis_csv) { fflush(vis_csv); fclose(vis_csv); vis_csv = nullptr; }
         {
-            std::lock_guard<std::mutex> lk(avi_mutex);
-            avi.finish();
-            avi = AviMjpegWriter{};
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            if (writer_active && !writer_closing) {
+                writer_closing = true;
+                writer_stop_seq = ring_write_seq;
+            }
         }
-        if (mcu_csv) { fflush(mcu_csv); fsync(fileno(mcu_csv)); fclose(mcu_csv); mcu_csv = nullptr; }
-        if (vis_csv) { fflush(vis_csv); fsync(fileno(vis_csv)); fclose(vis_csv); vis_csv = nullptr; }
-        sync();
+        ring_cv.notify_one();
+
+        const double dur_s = t_now - session_start_s;
         session_active = false;
         impact_stop_at_s = -1.0;
         cooldown_until_s = t_now + static_cast<double>(trigger_cooldown_s);
-        printf("TRIGGER_STOP reason=%s cooldown=%us\n", reason, trigger_cooldown_s);
+        printf("TRIGGER_STOP reason=%s dur=%.2fs avi_written=%lu ring_drops=%lu venc_drops=%lu max_q=%lu cooldown=%us\n",
+               reason, dur_s, avi_written.load(), avi_ring_drops.load(),
+               venc_busy_drops.load(), avi_max_q.load(), trigger_cooldown_s);
     };
 
-    if (!trigger_mode && flight_log_enable) {
-        mkdir(flight_log_root, 0755);
-        char ts_buf[32] = {};
-        const time_t now_t = time(nullptr);
-        struct tm tmv {};
-        localtime_r(&now_t, &tmv);
-        strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
-        const std::string log_dir = std::string(flight_log_root) + "/manual_" + ts_buf + "_" + std::to_string(static_cast<long>(getpid()));
-        mkdir(log_dir.c_str(), 0755);
-        mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
-        vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
-        if (mcu_csv) fputs(kMcuHeader, mcu_csv);
-        if (vis_csv) fputs(kVisHeader, vis_csv);
-        printf("FLIGHT_LOG_READY dir=%s\n", log_dir.c_str());
-    } else if (trigger_mode) {
-        printf("TRIGGER_MODE_READY cooldown=%us (2.5s pre-roll + impact auto-save armed)\n", trigger_cooldown_s);
-    }
+    // Clear any stale bench trigger file left before startup
+    if (trigger_file && *trigger_file) unlink(trigger_file);
 
     // 4. Bind HTTP preview socket (port 8081) BEFORE VI/VENC init (exact greenTarget order)
     int server = -1;
@@ -531,7 +894,7 @@ int main(int argc, char** argv) {
     attr.stVencAttr.enType = PT_JPEG;
     attr.stVencAttr.u32MaxPicWidth = attr.stVencAttr.u32PicWidth = size.u32Width;
     attr.stVencAttr.u32MaxPicHeight = attr.stVencAttr.u32PicHeight = size.u32Height;
-    attr.stVencAttr.u32BufSize = 2 * 1024 * 1024;
+    attr.stVencAttr.u32BufSize = 1024 * 1024;  // 1MB ION bitstream buf (plenty for 25-80KB 720p JPEG)
     attr.stVencAttr.bByFrame = CVI_TRUE;
     attr.stVencAttr.stAttrJpege.bSupportDCF = CVI_FALSE;
     attr.stVencAttr.stAttrJpege.stMPFCfg.u8LargeThumbNailNum = 0;
@@ -551,13 +914,23 @@ int main(int argc, char** argv) {
 
     std::thread server_thread;
     std::thread encoder_thread;
+    std::thread disk_writer_thread;
     if (g_display_on && server >= 0) server_thread = std::thread(http_server, server);
-    if (created) encoder_thread = std::thread(encoder_worker);
+    if (created) {
+        disk_writer_thread = std::thread(disk_writer_worker);
+        encoder_thread = std::thread(encoder_worker);
+    }
 
-    printf("CAMERA_READY display=%s osd=%s recorder=%s detect=%s rl=%s yolo_gate=%s\n",
+    if (trigger_mode) {
+        printf("TRIGGER_MODE_READY rec_stride=%u(%.1ffps) jpeg_q=%u max_s=%u cooldown=%us ring_slots=%zu(%.1fMB)\n",
+               g_record_stride, nominal_rec_fps, quality, max_record_s, trigger_cooldown_s,
+               kRingSlots, static_cast<double>(kRingSlots * kSlotReserveBytes) / (1024.0 * 1024.0));
+    }
+
+    printf("CAMERA_READY display=%s osd=%s recorder=%s trigger=%s detect=%s rl=%s yolo_gate=%s\n",
            g_display_on ? "on" : "off", g_osd_on ? "on" : "off",
-           recording_enabled ? "on" : "off", g_detect_on ? "on" : "off",
-           g_rl_on ? "on" : "off", g_yolo_gate_on ? "on" : "off");
+           recording_enabled ? "on" : "off", trigger_mode ? "on" : "off",
+           g_detect_on ? "on" : "off", g_rl_on ? "on" : "off", g_yolo_gate_on ? "on" : "off");
 
     unsigned long count = 0, dups = 0, timeouts = 0, frame_idx = 0;
     unsigned long det_calls = 0, det_hits = 0, rl_steps = 0, flush_tick = 0;
@@ -565,7 +938,7 @@ int main(int argc, char** argv) {
     uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
     double start = now_s(), report = start, next_rl_t = start;
     unsigned long last_encoded = 0, last_frame_count = 0;
-    bool diag_applied = false, tuning_failed = false;
+    bool diag_applied = false, tuning_failed = false, manual_started = false;
     uint8_t uart_seq = 0;
     const double rl_dt = 1.0 / static_cast<double>(uart_rate_hz);
 
@@ -620,9 +993,31 @@ int main(int argc, char** argv) {
         }
 
         if (t - start < 4.0) { CVI_VI_ReleaseChnFrame(0, 0, &frame); continue; }
-        if (!count) { firstpts = frame.stVFrame.u64PTS; last_win_pts = firstpts; report = t; next_rl_t = t; }
-        else if (frame.stVFrame.u64PTS <= lastpts) ++dups;
-        lastpts = frame.stVFrame.u64PTS; ++count;
+        if (!count) {
+            firstpts = frame.stVFrame.u64PTS;
+            last_win_pts = firstpts;
+            report = t;
+            next_rl_t = t;
+            // Start manual recording session right after 4s ISP/clock settle so AVI FPS is steady
+            if (!trigger_mode && !manual_started) {
+                manual_started = true;
+                if (recording_enabled) {
+                    start_recording_session(t, "manual", cli_record_dir);
+                } else if (flight_log_enable) {
+                    const std::string log_dir = make_unique_session_dir(flight_log_root, "manual");
+                    mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
+                    vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
+                    if (mcu_csv) fputs(kMcuHeader, mcu_csv);
+                    if (vis_csv) fputs(kVisHeader, vis_csv);
+                    printf("FLIGHT_LOG_READY dir=%s\n", log_dir.c_str());
+                }
+            }
+        } else if (frame.stVFrame.u64PTS <= lastpts) {
+            ++dups;
+        }
+        lastpts = frame.stVFrame.u64PTS;
+        ++count;
+        const uint64_t t_us = static_cast<uint64_t>(t * 1e6);
 
         const unsigned W = frame.stVFrame.u32Width, H = frame.stVFrame.u32Height;
         const bool do_detect = g_detect_on && ((frame_idx++ % g_detect_stride) == 0);
@@ -654,7 +1049,7 @@ int main(int argc, char** argv) {
                 if (last_vout.detection.detected) ++det_hits;
 
                 // Optional OSD box (OFF when osd_enable: false so recorded AVI is 100% clean)
-                if (g_osd_on && (g_display_on || recording_enabled) && last_vout.detection.detected) {
+                if (g_osd_on && (g_display_on || recording_enabled || session_active) && last_vout.detection.detected) {
                     const int cxp = static_cast<int>(std::lround(last_vout.detection.u_px));
                     const int cyp = static_cast<int>(std::lround(last_vout.detection.v_px));
                     int rp = static_cast<int>(std::lround(last_vout.detection.radius_px)) + 8;
@@ -674,48 +1069,65 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Hand off frame to async hardware VENC thread (or release immediately in combat mode)
-        if (created) {
+        // Hand off every record_stride-th VI frame to hardware VENC (~26.7fps @ stride=3 -> 0 VENC drops!)
+        const bool want_encode = created && (((count - 1) % g_record_stride) == 0);
+        if (want_encode) {
             std::lock_guard<std::mutex> guard(input_mutex);
-            if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); ++preview_replaced; }
+            if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); ++venc_busy_drops; }
             pending = frame;
+            pending_vi_id = count;
+            pending_nano_us = t_us;
             has_pending = true;
         } else {
             CVI_VI_ReleaseChnFrame(0, 0, &frame);
         }
 
-        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame to mcu_telemetry.csv when active)
-        const uint64_t t_us = static_cast<uint64_t>(t * 1e6);
+        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame or buffers 2.5s pre-roll in fixed RAM)
         if (uart.is_open()) uart.poll_rx(mcu_csv, t_us);
 
-        // Trigger state machine (CMD 0x02 flags bit5 = 0x20 rising edge: 1st=start, 2nd=stop+cooldown)
-        if (trigger_mode && uart.has_mcu()) {
-            const auto& mcu = uart.last_mcu();
-            const bool trig_bit = ((mcu.flags & 0x20) != 0);
-            if (trig_bit && !prev_trig_bit) {
-                if (!session_active) {
-                    if (t >= cooldown_until_s) {
-                        start_flight_session(t);
-                    } else {
-                        printf("TRIGGER_IGNORED cooldown_left=%.1fs\n", cooldown_until_s - t);
-                    }
+        // Defensive Trigger State Machine (CMD 0x02 flags bit5 rising edge OR /tmp/rl_vision_trigger)
+        if (trigger_mode) {
+            unsigned trig_edges = uart.consume_trigger_edges();
+            if (trigger_file && *trigger_file && ((count % 4) == 0) && access(trigger_file, F_OK) == 0) {
+                if (unlink(trigger_file) == 0) ++trig_edges;
+            }
+
+            if (trig_edges > 0) {
+                if ((t - last_trigger_edge_s) < kTriggerDebounceS) {
+                    printf("TRIGGER_DEBOUNCED dt_ms=%.0f\n", (t - last_trigger_edge_s) * 1000.0);
                 } else {
-                    stop_flight_session(t, "trigger2");
+                    last_trigger_edge_s = t;
+                    if (!session_active) {
+                        if (t >= cooldown_until_s) {
+                            start_recording_session(t, "flight");
+                        } else {
+                            printf("TRIGGER_IGNORED cooldown_left=%.1fs\n", cooldown_until_s - t);
+                        }
+                    } else {
+                        stop_recording_session(t, "trigger2");
+                    }
                 }
             }
-            prev_trig_bit = trig_bit;
 
-            // Safety net 1: on IMPACT (state==2 or flags bit3), flush immediately & arm 2.0s post-impact auto-save
+            // Safety nets while recording:
+            //   1) Impact detected (state==2 or flags bit3): immediately flush CSVs + force background sync, auto-stop in 2.0s
+            //   2) Missing Trigger 2 timeout: hard cap at max_record_s (default 30s) so video always closes cleanly
             if (session_active) {
-                const bool impact = (mcu.state == 2) || ((mcu.flags & 0x08) != 0);
-                if (impact && impact_stop_at_s < 0.0) {
-                    if (mcu_csv) { fflush(mcu_csv); fsync(fileno(mcu_csv)); }
-                    if (vis_csv) { fflush(vis_csv); fsync(fileno(vis_csv)); }
+                if (uart.consume_impact_seen() && impact_stop_at_s < 0.0) {
+                    if (mcu_csv) fflush(mcu_csv);
+                    if (vis_csv) fflush(vis_csv);
+                    {
+                        std::lock_guard<std::mutex> lk(ring_mtx);
+                        writer_force_sync = true;
+                    }
+                    ring_cv.notify_one();
                     impact_stop_at_s = t + 2.0;
-                    printf("IMPACT_DETECTED flushed CSVs, auto-stop armed in 2.0s\n");
+                    printf("IMPACT_DETECTED flushed buffers, auto-stop armed in 2.0s\n");
                 }
-                if ((impact_stop_at_s > 0.0 && t >= impact_stop_at_s) || (t - session_start_s >= 30.0)) {
-                    stop_flight_session(t, (impact_stop_at_s > 0.0 && t >= impact_stop_at_s) ? "impact_postroll" : "max_30s_safety");
+                if (impact_stop_at_s > 0.0 && t >= impact_stop_at_s) {
+                    stop_recording_session(t, "impact_postroll");
+                } else if ((t - session_start_s) >= static_cast<double>(max_record_s)) {
+                    stop_recording_session(t, "max_duration_cap");
                 }
             }
         }
@@ -745,7 +1157,7 @@ int main(int argc, char** argv) {
 
             if (flight_log_enable) {
                 const auto mem = vision.current_outer_memory();
-                char row[512];
+                char row[384];
                 const int n = snprintf(row, sizeof(row),
                     "%llu,%lu,%u,%d,%.0f,%.0f,%d,%d,%.2f,%.2f,%.2f,%d,%d,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
@@ -765,23 +1177,17 @@ int main(int argc, char** argv) {
                     last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3]);
                 if (n > 0) {
                     if (vis_csv) {
-                        fputs(row, vis_csv);
+                        fwrite(row, 1, static_cast<size_t>(n), vis_csv);
                     } else if (trigger_mode) {
-                        if (vis_preroll.size() >= 125) vis_preroll.pop_front(); // 2.5s @ 50Hz
-                        vis_preroll.emplace_back(row, static_cast<size_t>(n));
+                        g_vis_preroll.push(row, static_cast<size_t>(n));
                     }
                 }
             }
 
-            // Periodic power-loss protection: fflush every 0.2s, fsync to NAND every 0.5s
-            ++flush_tick;
-            if ((flush_tick % 10) == 0) {
+            // Non-blocking user-space fflush to kernel buffer every 0.2s (background disk thread does fdatasync)
+            if ((++flush_tick % 10) == 0) {
                 if (mcu_csv) fflush(mcu_csv);
                 if (vis_csv) fflush(vis_csv);
-            }
-            if ((flush_tick % 25) == 0) {
-                if (mcu_csv) fsync(fileno(mcu_csv));
-                if (vis_csv) fsync(fileno(vis_csv));
             }
         }
 
@@ -791,8 +1197,10 @@ int main(int argc, char** argv) {
             const double wfps = static_cast<double>(count - last_frame_count) / dt_w;
             const double wpts = (last_win_pts && lastpts > last_win_pts)
                 ? static_cast<double>(count - last_frame_count) * 1e6 / static_cast<double>(lastpts - last_win_pts) : 0.0;
-            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f fins=(%+.1f,%+.1f,%+.1f,%+.1f) uart_tx=%llu rx_mcu=%llu\n",
+            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f avi_w=%lu drops=%lu/%lu rec=%d vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f fins=(%+.1f,%+.1f,%+.1f,%+.1f) uart_tx=%llu rx_mcu=%llu\n",
                    count, wfps, wpts, dups, enc, (enc - last_encoded) / dt_w,
+                   avi_written.load(), venc_busy_drops.load(), avi_ring_drops.load(),
+                   session_active ? 1 : 0,
                    det_calls ? (vis_ms_sum / det_calls) : 0.0,
                    rl_steps ? (rl_ms_sum / rl_steps) : 0.0,
                    det_hits, det_calls, last_vout.rl_obs.dx, last_vout.rl_obs.dy,
@@ -806,12 +1214,13 @@ int main(int argc, char** argv) {
     }
 
     if (encoder_thread.joinable()) encoder_thread.join();
-    uart.close_port();
-    if (avi_active.load(std::memory_order_relaxed)) {
-        avi_active.store(false, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(avi_mutex);
-        if (!avi.finish()) recording_failed = 1;
+    if (session_active) {
+        stop_recording_session(now_s(), "shutdown");
     }
+    ring_cv.notify_all();
+    if (disk_writer_thread.joinable()) disk_writer_thread.join();
+
+    uart.close_port();
     if (mcu_csv) fclose(mcu_csv);
     if (vis_csv) fclose(vis_csv);
     { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); has_pending = false; } }
@@ -820,7 +1229,8 @@ int main(int argc, char** argv) {
     SAMPLE_COMM_VI_DestroyIsp(&cfg);
     SAMPLE_COMM_VI_DestroyVi(&cfg);
     SAMPLE_COMM_SYS_Exit();
-    printf("stopped frames=%lu encoded=%lu errors=%lu tuning_failed=%d recording_failed=%d\n",
-           count, encoded.load(), errors.load(), tuning_failed ? 1 : 0, recording_failed.load());
+    printf("stopped frames=%lu encoded=%lu avi_written=%lu ring_drops=%lu venc_drops=%lu errors=%lu tuning_failed=%d recording_failed=%d\n",
+           count, encoded.load(), avi_written.load(), avi_ring_drops.load(), venc_busy_drops.load(),
+           errors.load(), tuning_failed ? 1 : 0, recording_failed.load());
     return (rc || errors || tuning_failed || recording_failed) ? 1 : 0;
 }

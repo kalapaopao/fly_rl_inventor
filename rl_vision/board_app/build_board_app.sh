@@ -76,7 +76,7 @@ for src in "${CXX_SRCS[@]}"; do
     base="$(basename "$src" .cpp)"
     obj="$OBJ/${base}.o"
     OBJS+=("$obj")
-    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
+    if [ "$base" = "camera" ] || [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
         "$CXX" -std=c++17 "${COMMON_FLAGS[@]}" -Wall -Wextra -c "$src" -o "$obj"
     fi
 done
@@ -91,4 +91,10 @@ echo "=== Linking unified camera ==="
 
 ls -lh "$OUT/camera"
 file "$OUT/camera"
+
+echo "=== Building on-board PTY STM32 HIL smoke-test simulator ==="
+"$CXX" -std=c++17 "${COMMON_FLAGS[@]}" -Wall -Wextra \
+    "$APP_DIR/pty_stm32_sim.cpp" "$REPO/src/uart_v2_codec.cpp" \
+    -o "$OUT/pty_stm32_sim" -Wl,--gc-sections -lutil -lm
+ls -lh "$OUT/pty_stm32_sim"
 echo "BUILD_BOARD_APP_OK"

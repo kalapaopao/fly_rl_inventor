@@ -1,9 +1,12 @@
 #!/bin/sh
-# Unified GC4653 80fps + RL Vision + Hardware VENC Recorder supervisor
-# Adapted directly from licheeRV-nano-greenTarget/start.sh (dynamic ROOT, 5.10.4-tag* compatible).
+# Unified GC4653 80fps + RL Vision + Gap-Free Triggered Flight Recorder supervisor
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-CONFIG="${FLY_CONFIG_FILE:-$ROOT/config.yaml}"
+if [ "${AUTO_BOOT:-0}" = "1" ]; then
+    CONFIG="${FLY_CONFIG_FILE:-$ROOT/config_boot.yaml}"
+else
+    CONFIG="${FLY_CONFIG_FILE:-$ROOT/config.yaml}"
+fi
 
 config_error() { echo "CONFIG_ERROR: $*" >&2; exit 2; }
 validate_integer() {
@@ -18,8 +21,8 @@ validate_float() {
 }
 
 EXPOSURE_MODE=manual
-MANUAL_EXP_US=3000
-MANUAL_AGAIN=1024
+MANUAL_EXP_US=2500
+MANUAL_AGAIN=2048
 MANUAL_DGAIN=1024
 MANUAL_ISPGAIN=1024
 AUTO_EXP_MAX_US=0
@@ -32,8 +35,9 @@ BLC_GR=256
 BLC_GB=256
 BLC_B=256
 TNR_ENABLE=false
-JPEG_QUALITY=90
-WEB_FPS=30
+JPEG_QUALITY=75
+RECORD_STRIDE=3
+WEB_FPS=25
 RUN_SECONDS=120
 RECORD_ENABLE=false
 RECORDING=0
@@ -62,6 +66,7 @@ UART_BAUD=115200
 UART_RATE_HZ=50
 FLIGHT_LOG_ENABLE=true
 TRIGGER_MODE=true
+MAX_RECORD_S=30
 TRIGGER_COOLDOWN_S=5
 
 [ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
@@ -89,6 +94,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         black_level_b) BLC_B=$value;;
         tnr_enable) TNR_ENABLE=$value;;
         jpeg_quality) JPEG_QUALITY=$value;;
+        record_stride) RECORD_STRIDE=$value;;
         web_fps) WEB_FPS=$value;;
         run_seconds) RUN_SECONDS=$value;;
         record_enable) RECORD_ENABLE=$value;;
@@ -117,17 +123,26 @@ while IFS= read -r line || [ -n "$line" ]; do
         uart_rate_hz) UART_RATE_HZ=$value;;
         flight_log_enable) FLIGHT_LOG_ENABLE=$value;;
         trigger_mode) TRIGGER_MODE=$value;;
+        max_record_s) MAX_RECORD_S=$value;;
         trigger_cooldown_s) TRIGGER_COOLDOWN_S=$value;;
         *) config_error "unknown key $key";;
     esac
 done < "$CONFIG"
 
+[ -n "${UART_DEVICE_OVERRIDE:-}" ] && UART_DEVICE="$UART_DEVICE_OVERRIDE"
+[ -n "${MAX_RECORD_S_OVERRIDE:-}" ] && MAX_RECORD_S="$MAX_RECORD_S_OVERRIDE"
+[ -n "${TRIGGER_COOLDOWN_S_OVERRIDE:-}" ] && TRIGGER_COOLDOWN_S="$TRIGGER_COOLDOWN_S_OVERRIDE"
+
 validate_integer manual_exposure_us "$MANUAL_EXP_US" 100 10000
-validate_integer jpeg_quality "$JPEG_QUALITY" 75 95
+validate_integer jpeg_quality "$JPEG_QUALITY" 50 95
+validate_integer record_stride "$RECORD_STRIDE" 1 10
 validate_integer web_fps "$WEB_FPS" 5 60
 validate_integer detect_stride "$DETECT_STRIDE" 1 10
 validate_integer crop_width "$CROP_WIDTH" 64 1280
 validate_integer full_frame_stride "$FULL_FRAME_STRIDE" 1 8
+validate_integer max_record_s "$MAX_RECORD_S" 3 600
+validate_integer trigger_cooldown_s "$TRIGGER_COOLDOWN_S" 0 3600
+validate_integer run_seconds "$RUN_SECONDS" 0 86400
 validate_float cam_fx "$CAM_FX"
 validate_float cam_fy "$CAM_FY"
 validate_float cam_cx "$CAM_CX"
@@ -140,7 +155,7 @@ esac
 
 DURATION=${1:-$RUN_SECONDS}
 if [ "$DURATION" = '--check-config' ]; then
-    echo "CONFIG_OK root=$ROOT exp=$EXPOSURE_MODE:${MANUAL_EXP_US}us display=$DISPLAY_ENABLE osd=$OSD_ENABLE record=$RECORD_ENABLE detect=$DETECT_ENABLE rl=$RL_ENABLE($RL_MODEL_PATH) yolo_gate=$YOLO_GATE_ENABLE uart=$UART_ENABLE($UART_DEVICE@$UART_BAUD)"
+    echo "CONFIG_OK config=$CONFIG exp=$EXPOSURE_MODE:${MANUAL_EXP_US}us q=$JPEG_QUALITY rec_stride=$RECORD_STRIDE display=$DISPLAY_ENABLE osd=$OSD_ENABLE record=$RECORD_ENABLE trigger=$TRIGGER_MODE(max=${MAX_RECORD_S}s,cd=${TRIGGER_COOLDOWN_S}s) detect=$DETECT_ENABLE rl=$RL_ENABLE($RL_MODEL_PATH) uart=$UART_ENABLE($UART_DEVICE@$UART_BAUD)"
     exit 0
 fi
 if [ "$DURATION" = '--recording' ] || [ "$DURATION" = '--recoding' ]; then
@@ -150,6 +165,7 @@ fi
 if [ "$RECORD_ENABLE" = 'true' ]; then
     RECORDING=1
 fi
+validate_integer duration "$DURATION" 0 86400
 
 export RECORD80_EXPOSURE_MODE="$EXPOSURE_MODE"
 export RECORD80_MANUAL_EXP_US="$MANUAL_EXP_US"
@@ -167,6 +183,7 @@ export RECORD80_BLC_GB="$BLC_GB"
 export RECORD80_BLC_B="$BLC_B"
 export TNR_ENABLE="$TNR_ENABLE"
 export RECORD80_JPEG_QUALITY="$JPEG_QUALITY"
+export RECORD_STRIDE="$RECORD_STRIDE"
 export WEB_FPS="$WEB_FPS"
 export DISPLAY_ENABLE="$DISPLAY_ENABLE"
 export OSD_ENABLE="$OSD_ENABLE"
@@ -191,8 +208,9 @@ export UART_DEVICE="$UART_DEVICE"
 export UART_BAUD="$UART_BAUD"
 export UART_RATE_HZ="$UART_RATE_HZ"
 export FLIGHT_LOG_ENABLE="$FLIGHT_LOG_ENABLE"
-export FLIGHT_LOG_ROOT="$ROOT/flight_logs"
+export FLIGHT_LOG_ROOT="${FLIGHT_LOG_ROOT_OVERRIDE:-$ROOT/flight_logs}"
 export TRIGGER_MODE="$TRIGGER_MODE"
+export MAX_RECORD_S="$MAX_RECORD_S"
 export TRIGGER_COOLDOWN_S="$TRIGGER_COOLDOWN_S"
 
 REG=0x030028c4
@@ -239,8 +257,14 @@ if pidof camera >/dev/null 2>&1; then
     echo "CAMERA_IN_USE; run: sh $ROOT/stop.sh"; exit 3
 fi
 
-TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
-[ "$TEMP" -lt 72000 ] || { echo "TOO_HOT_TO_START=$TEMP"; exit 4; }
+TEMP_MAX_START=80000
+TEMP_MAX_RUN=85000
+if [ "${AUTO_BOOT:-0}" = "1" ]; then
+    TEMP_MAX_START=90000
+    TEMP_MAX_RUN=95000
+fi
+TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 45000)
+[ "$TEMP" -lt "$TEMP_MAX_START" ] || { echo "TOO_HOT_TO_START=$TEMP"; exit 4; }
 [ "$(clock)" = "$ORIG" ] || devmem "$REG" 32 "$ORIG"
 
 mkdir "$LOCK"
@@ -250,38 +274,58 @@ export LD_LIBRARY_PATH=/mnt/system/usr/lib:/mnt/system/usr/lib/3rd:/usr/bin/lib
 export WEB_IP_BIND="$WEB_BIND"
 WEB_IP=0.0.0.0
 
+: > "$LOG"
 if [ "$RECORDING" -eq 1 ]; then
     RECORD_DIR="$ROOT/recordings"
     mkdir -p "$RECORD_DIR"
-    "$ROOT/camera" "$WEB_IP" "$RECORD_DIR" 80 --recording-internal >"$LOG" 2>&1 &
+    "$ROOT/camera" "$WEB_IP" "$RECORD_DIR" 80 --recording-internal >>"$LOG" 2>&1 &
 else
-    "$ROOT/camera" "$WEB_IP" /tmp 80 >"$LOG" 2>&1 &
+    "$ROOT/camera" "$WEB_IP" /tmp 80 >>"$LOG" 2>&1 &
 fi
 CAM_PID=$!
 printf '%s\n' "$CAM_PID" > "$LOCK/camera.pid"
 
-sleep 6
-kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_EXITED_EARLY; tail -20 "$LOG"; exit 5; }
-grep -q '^CAMERA_READY' "$LOG" || { echo CAMERA_NOT_READY; tail -20 "$LOG"; exit 5; }
+# Wait up to 9s for CAMERA_READY before switching GC4653 MCLK to 36MHz (80fps)
+READY_OK=0
+i=0
+while [ "$i" -lt 18 ]; do
+    sleep 0.5 2>/dev/null || sleep 1
+    kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_EXITED_EARLY; tail -25 "$LOG"; exit 5; }
+    if grep -q '^CAMERA_READY' "$LOG" 2>/dev/null; then
+        READY_OK=1
+        break
+    fi
+    i=$((i + 1))
+done
+[ "$READY_OK" -eq 1 ] || { echo CAMERA_NOT_READY; tail -25 "$LOG"; exit 5; }
 
 # Boost sensor clock to 36MHz AFTER camera + VI + VENC are initialized (~80fps)
 CHANGED=1
 devmem "$REG" 32 "$TARGET"
-echo "CAMERA_RUNNING fps_target=80 exp=${MANUAL_EXP_US}us display=$DISPLAY_ENABLE osd=$OSD_ENABLE recording=$RECORDING rl=$RL_ENABLE yolo_gate=$YOLO_GATE_ENABLE duration=${DURATION}s"
+echo "CAMERA_RUNNING config=$CONFIG fps_target=80 rec_stride=$RECORD_STRIDE jpeg_q=$JPEG_QUALITY exp=${MANUAL_EXP_US}us display=$DISPLAY_ENABLE trigger=$TRIGGER_MODE recording=$RECORDING rl=$RL_ENABLE duration=${DURATION}s"
 [ "$DISPLAY_ENABLE" = "true" ] && echo "WEB_READY http://<board-ip>:8081/  (snapshot: /snapshot.jpg)"
 [ "$RECORDING" -eq 1 ] && echo "RECORDING_DIR=$ROOT/recordings"
 
 START=$(date +%s)
 LAST_STATS=''
+LOOP_TICK=0
 while [ "$DURATION" -eq 0 ] || [ $(( $(date +%s) - START )) -lt "$DURATION" ]; do
     sleep 2
-    kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_CRASH; tail -20 "$LOG"; exit 6; }
-    TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
-    [ "$TEMP" -lt 75000 ] || { echo "TEMP_LIMIT=$TEMP"; exit 7; }
+    kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_CRASH; tail -25 "$LOG"; exit 6; }
+    TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 45000)
+    [ "$TEMP" -lt "$TEMP_MAX_RUN" ] || { echo "TEMP_LIMIT=$TEMP"; exit 7; }
     NEW_STATS=$(grep '^capture_frames=' "$LOG" | tail -n 1 || :)
     if [ -n "$NEW_STATS" ] && [ "$NEW_STATS" != "$LAST_STATS" ]; then
         echo "$NEW_STATS"
         LAST_STATS="$NEW_STATS"
+    fi
+    # Cap /tmp tmpfs log size at ~512KB during 24/7 operation so RAM tmpfs never fills up
+    LOOP_TICK=$((LOOP_TICK + 1))
+    if [ $((LOOP_TICK % 60)) -eq 0 ] && [ -f "$LOG" ]; then
+        LOG_SZ=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+        if [ "$LOG_SZ" -gt 524288 ]; then
+            tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && cat "$LOG.tmp" > "$LOG" && rm -f "$LOG.tmp" || :
+        fi
     fi
 done
 echo TEST_COMPLETED
