@@ -27,14 +27,15 @@ inline ImuSample mcu_payload_to_imu(const uart_v2::McuStatePayload& mcu) {
     imu.gyro_rad_s[1] = mcu.gy_rad_s;
     imu.gyro_rad_s[2] = mcu.gz_rad_s;
 
-    // Unit gravity vector in body frame from roll/pitch
+    // Unit gravity vector in base_link (+X right, +Y up, -Z nose; level upright = (0, -1, 0))
+    // Matches stm32_handover_pack/inner_loop_ctrl.c::InnerLoop_UpdateIMU200Hz().
     const float r = mcu.roll_deg * kDegToRad;
     const float p = mcu.pitch_deg * kDegToRad;
     const float cr = std::cos(r), sr = std::sin(r);
     const float cp = std::cos(p), sp = std::sin(p);
-    imu.g_body[0] = sp;
-    imu.g_body[1] = -cp * sr;
-    imu.g_body[2] = -cp * cr;
+    imu.g_body[0] = -cp * sr;
+    imu.g_body[1] = -cp * cr;
+    imu.g_body[2] = -sp;
 
     // Real ICM-42688-P proper acceleration (m/s^2) from v2.1 (clipped +-16g)
     auto clip16g = [](float v) { return (v < -156.9064f) ? -156.9064f : ((v > 156.9064f) ? 156.9064f : v); };
@@ -170,7 +171,7 @@ public:
                             ++pending_trig_edges_;
                         }
                         prev_trig_bit_ = trig_bit;
-                        if (last_mcu_.state == 2 || ((last_mcu_.flags & 0x08u) != 0)) {
+                        if ((last_mcu_.flags & 0x08u) != 0) {
                             saw_impact_ = true;
                         }
                         StampedMcuFrame item{nano_rx_us, f.seq, last_mcu_};

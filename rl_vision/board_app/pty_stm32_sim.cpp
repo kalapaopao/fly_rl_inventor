@@ -80,7 +80,10 @@ int main() {
     rl_vision::uart_v2::FrameParser rx_parser;
     uint8_t tx_seq = 0;
     uint8_t last_nano_seq = 0;
-    unsigned long rx_servo_cnt = 0;
+    bool has_nano_seq = false;
+    unsigned long rx_rl_cmd_cnt = 0;
+    unsigned long rx_seq_drops = 0;
+    float last_cmd_ax = 0.0f, last_cmd_ay = 0.0f;
 
     // 23.0s @ 100Hz = 2300 ticks:
     //   0.0..8.0s  : Camera init + 4s ISP settle + standby pre-roll
@@ -120,17 +123,28 @@ int main() {
             const ssize_t rn = ::read(master_fd, rbuf, sizeof(rbuf));
             if (rn <= 0) break;
             for (const auto& f : rx_parser.feed(rbuf, static_cast<size_t>(rn))) {
-                if (f.cmd == 0x03) {
-                    last_nano_seq = f.seq;
-                    ++rx_servo_cnt;
+                if (f.cmd == rl_vision::uart_v2::kCmdRlCmd) {
+                    rl_vision::uart_v2::RlCmdPayload cmd{};
+                    if (rl_vision::uart_v2::decode_rl_cmd(f.payload.data(), f.payload.size(), cmd)) {
+                        if (has_nano_seq) {
+                            const uint8_t gap = static_cast<uint8_t>(f.seq - last_nano_seq);
+                            if (gap > 1) rx_seq_drops += (gap - 1);
+                        }
+                        last_nano_seq = f.seq;
+                        has_nano_seq = true;
+                        last_cmd_ax = cmd.cmd_ax;
+                        last_cmd_ay = cmd.cmd_ay;
+                        ++rx_rl_cmd_cnt;
+                    }
                 }
             }
         }
         usleep(10000);
     }
 
-    printf("PTY_SIM_DONE tx_mcu=%u rx_nano_servo=%lu\n", static_cast<unsigned>(tx_seq), rx_servo_cnt);
+    printf("PTY_SIM_DONE tx_mcu=%u rx_cmd05=%lu seq_drops=%lu last_cmd=(%.2f,%.2f)\n",
+           static_cast<unsigned>(tx_seq), rx_rl_cmd_cnt, rx_seq_drops, last_cmd_ax, last_cmd_ay);
     close(master_fd);
     close(slave_fd);
-    return (rx_servo_cnt > 400) ? 0 : 2;
+    return (rx_rl_cmd_cnt > 400 && rx_seq_drops == 0) ? 0 : 2;
 }

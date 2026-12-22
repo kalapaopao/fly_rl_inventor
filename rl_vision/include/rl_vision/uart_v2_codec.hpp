@@ -31,6 +31,9 @@ constexpr uint8_t kLenServo = 0x0A;
 constexpr uint8_t kCmdServoAck = 0x04; // STM32 -> Nano: servo ack (LEN=0x11, total 24B)
 constexpr uint8_t kLenServoAck = 0x11;
 
+constexpr uint8_t kCmdRlCmd = 0x05;    // Nano -> STM32: dual-loop outer overload cmd (LEN=0x15, total 28B)
+constexpr uint8_t kLenRlCmd = 0x15;
+
 struct McuStatePayload {
     bool is_v21 = false;
     uint32_t mcu_us = 0;
@@ -62,6 +65,16 @@ struct ServoAckPayload {
     std::array<float, 4> actual_deg = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
+/// Dual-loop Nano -> STM32 outer-loop overload command (matches stm32_handover_pack UartV2_RlCmdPayload_t).
+struct RlCmdPayload {
+    bool vis_detected = false;
+    float cmd_ax = 0.0f;         // Target lateral aerodynamic overload (m/s^2, [-6.0, +6.0])
+    float cmd_ay = 0.0f;         // Target normal/lift aerodynamic overload (m/s^2, [-6.0, +6.0])
+    float vis_yaw_deg = 0.0f;    // Green beacon horizontal LOS angle (deg)
+    float vis_pitch_deg = 0.0f;  // Green beacon vertical LOS angle (deg)
+    float vis_dist_m = -1.0f;    // Estimated distance (m, -1 if unavailable)
+};
+
 struct ParsedFrame {
     uint8_t cmd = 0;
     uint8_t seq = 0;
@@ -78,10 +91,12 @@ std::vector<uint8_t> encode_servo_ack(uint8_t seq,
                                       const std::array<float, 4>& target_deg,
                                       const std::array<float, 4>& actual_deg);
 std::vector<uint8_t> encode_mcu(uint8_t seq, const McuStatePayload& mcu);
+std::vector<uint8_t> encode_rl_cmd(uint8_t seq, const RlCmdPayload& cmd);
 
 bool decode_mcu(const uint8_t* payload, size_t len, McuStatePayload& out);
 bool decode_servo(const uint8_t* payload, size_t len, ServoCmdPayload& out);
 bool decode_servo_ack(const uint8_t* payload, size_t len, ServoAckPayload& out);
+bool decode_rl_cmd(const uint8_t* payload, size_t len, RlCmdPayload& out);
 
 /// Streaming byte parser with 1-byte resync on bad CRC/LEN (exact match to uart_v2_frames.py).
 class FrameParser {

@@ -80,5 +80,5 @@ flight_log_enable: true
 trigger_mode: true
 # 单次触发最长录制秒数上限（防止第2次触发一直没来导致视频未封尾；默认 30 秒自动完整保存）
 max_record_s: 30
-# 停止录制后的防误触冷却秒数（默认 5 秒；若需要 5 分钟改为 300）
+# 停止录制后的防误触冷却秒数（默认 5 秒）
 trigger_cooldown_s: 5

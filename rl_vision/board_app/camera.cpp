@@ -1132,16 +1132,16 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 50Hz RL Policy inference + UART v2 TX + full-state vision_rl.csv logging
+        // 50Hz Outer-Loop RL Policy inference + Dual-Loop UART v2.2 CMD 0x05 TX + vision_rl.csv logging
         if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
             while (next_rl_t <= t) next_rl_t += rl_dt;
             rl_vision::ImuSample imu{};
             bool on_rail = false;
             if (uart.has_mcu()) {
                 imu = rl_vision::mcu_payload_to_imu(uart.last_mcu());
-                on_rail = (uart.last_mcu().state == 0) || ((uart.last_mcu().flags & 0x01) != 0);
+                on_rail = ((uart.last_mcu().flags & 0x01u) != 0);
             } else {
-                imu.g_body[2] = -1.0f;
+                imu.g_body[1] = -1.0f;  // base_link level upright (+Y up -> gravity along -Y)
             }
             const double tr0 = now_s();
             last_rout = policy.step(vision, imu, on_rail, static_cast<float>(rl_dt), t);
@@ -1149,10 +1149,19 @@ int main(int argc, char** argv) {
             rl_ms_sum += rl_dt_ms;
             ++rl_steps;
 
-            const uint8_t servo_seq = uart_seq;
+            constexpr float kOuterOverloadScale = 6.0f;  // Matches STM32 inner_loop_ctrl.c (clamp(cmd / 6.0, -1.5, 1.5))
+            const float cmd_ax = on_rail ? 0.0f : (last_rout.outer_cmd_norm[0] * kOuterOverloadScale);
+            const float cmd_ay = on_rail ? 0.0f : (last_rout.outer_cmd_norm[1] * kOuterOverloadScale);
+            const uint8_t cmd_seq = uart_seq;
             if (uart.is_open()) {
-                uart.send_frame(rl_vision::uart_v2::encode_servo(uart_seq++, static_cast<uint16_t>(rl_dt * 1000.0), last_rout.fin_deg, policy.meta().servo_limit_deg));
-                uart.send_frame(rl_vision::uart_v2::encode_target(uart_seq++, last_vout.uart_telemetry));
+                rl_vision::uart_v2::RlCmdPayload rl_cmd{};
+                rl_cmd.vis_detected = last_vout.uart_telemetry.detected;
+                rl_cmd.cmd_ax = cmd_ax;
+                rl_cmd.cmd_ay = cmd_ay;
+                rl_cmd.vis_yaw_deg = last_vout.uart_telemetry.yaw_deg;
+                rl_cmd.vis_pitch_deg = last_vout.uart_telemetry.pitch_deg;
+                rl_cmd.vis_dist_m = last_vout.uart_telemetry.dist_m;
+                uart.send_frame(rl_vision::uart_v2::encode_rl_cmd(uart_seq++, rl_cmd));
             }
 
             if (flight_log_enable) {
@@ -1162,7 +1171,7 @@ int main(int argc, char** argv) {
                     "%llu,%lu,%u,%d,%.0f,%.0f,%d,%d,%.2f,%.2f,%.2f,%d,%d,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
-                    static_cast<unsigned long long>(t_us), count, static_cast<unsigned>(servo_seq), on_rail ? 1 : 0,
+                    static_cast<unsigned long long>(t_us), count, static_cast<unsigned>(cmd_seq), on_rail ? 1 : 0,
                     last_vis_us, rl_dt_ms * 1000.0,
                     last_vout.detection.detected ? 1 : 0, last_vout.track.locked ? 1 : 0,
                     last_vout.detection.u_px, last_vout.detection.v_px, last_vout.detection.radius_px,
@@ -1197,14 +1206,14 @@ int main(int argc, char** argv) {
             const double wfps = static_cast<double>(count - last_frame_count) / dt_w;
             const double wpts = (last_win_pts && lastpts > last_win_pts)
                 ? static_cast<double>(count - last_frame_count) * 1e6 / static_cast<double>(lastpts - last_win_pts) : 0.0;
-            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f avi_w=%lu drops=%lu/%lu rec=%d vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f fins=(%+.1f,%+.1f,%+.1f,%+.1f) uart_tx=%llu rx_mcu=%llu\n",
+            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f avi_w=%lu drops=%lu/%lu rec=%d vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f cmd=(%+.2f,%+.2f) uart_tx=%llu rx_mcu=%llu\n",
                    count, wfps, wpts, dups, enc, (enc - last_encoded) / dt_w,
                    avi_written.load(), venc_busy_drops.load(), avi_ring_drops.load(),
                    session_active ? 1 : 0,
                    det_calls ? (vis_ms_sum / det_calls) : 0.0,
                    rl_steps ? (rl_ms_sum / rl_steps) : 0.0,
                    det_hits, det_calls, last_vout.rl_obs.dx, last_vout.rl_obs.dy,
-                   last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3],
+                   last_rout.outer_cmd_norm[0] * 6.0f, last_rout.outer_cmd_norm[1] * 6.0f,
                    static_cast<unsigned long long>(uart.tx_frames()),
                    static_cast<unsigned long long>(uart.rx_mcu_frames()));
             last_frame_count = count; last_win_pts = lastpts; last_encoded = enc;
