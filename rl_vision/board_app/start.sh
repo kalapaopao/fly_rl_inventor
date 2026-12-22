@@ -267,6 +267,12 @@ TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 45000)
 [ "$TEMP" -lt "$TEMP_MAX_START" ] || { echo "TOO_HOT_TO_START=$TEMP"; exit 4; }
 [ "$(clock)" = "$ORIG" ] || devmem "$REG" 32 "$ORIG"
 
+# Ensure LicheeRV Nano GPIOA_19 (UART1_TX) and GPIOA_18 (UART1_RX) are muxed to UART1 (0x6)
+if [ "$UART_ENABLE" = "true" ] && [ "$UART_DEVICE" = "/dev/ttyS1" ]; then
+    devmem 0x03001064 32 0x6 || :
+    devmem 0x03001068 32 0x6 || :
+fi
+
 mkdir "$LOCK"
 OWN_LOCK=1
 printf '%s\n' "$$" > "$LOCK/supervisor.pid"
