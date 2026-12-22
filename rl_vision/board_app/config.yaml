@@ -1,0 +1,56 @@
+# rl_vision / GC4653 板端调参配置（沿用 licheeRV-nano-greenTarget 风格）
+# 修改后重新运行 sh start.sh 生效；sh start.sh --check-config 可校验配置。
+
+# ---- 曝光与增益（与仿真 front_camera.json 的 3000us 对齐）----
+exposure_mode: manual
+manual_exposure_us: 3000
+manual_analog_gain_x1024: 1024
+manual_digital_gain_x1024: 1024
+manual_isp_gain_x1024: 1024
+
+auto_exposure_max_us: 0
+auto_analog_gain_max_x1024: 0
+auto_digital_gain_max_x1024: 0
+auto_isp_gain_max_x1024: 0
+
+black_level_mode: manual
+black_level_r: 256
+black_level_gr: 256
+black_level_gb: 256
+black_level_b: 256
+
+# ---- 网页预览与录像 ----
+jpeg_quality: 85
+run_seconds: 120
+# true = 每次启动自动录制干净 80fps AVI 到 recordings/；false = 仅预览
+record_enable: false
+# auto = 监听所有网卡（10.56.73.1 / 10.133.124.1 / Wi-Fi 均可访问 :8081）
+web_ip: auto
+# true = 开启硬件 JPEG 编码与 :8081 网页预览；false = 纯实战低功耗模式
+display_enable: true
+# false = 画面不画检测框（录 YOLO 训练集务必保持 false！）；true = 在网页/录像上画绿灯框
+osd_enable: false
+
+# ---- 视觉识别与 YOLO 门控 ----
+detect_enable: true
+detect_stride: 1
+crop_width: 1088
+# 预留异步 TPU YOLO 门控开关（当前为 false，走传统绿圆检测 + 2D 卡尔曼）
+yolo_gate_enable: false
+
+# ---- 相机内参（与 front_camera.json 对齐）----
+cam_fx: 1023.2
+cam_fy: 1022.2
+cam_cx: 643.8
+cam_cy: 382.8
+
+# ---- 强化学习策略推理（50Hz）----
+rl_enable: true
+rl_model: best_hier_v3.rlp
+
+# ---- 双向 UART v2（/dev/ttyS1 <-> STM32）----
+# 联调电控时改为 true；仅看画质/录数据集时可保持 false
+uart_enable: false
+uart_device: /dev/ttyS1
+uart_baud: 115200
+uart_rate_hz: 50

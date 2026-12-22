@@ -1,0 +1,251 @@
+#!/bin/sh
+# Unified GC4653 80fps + RL Vision + Hardware VENC Recorder supervisor
+# Adapted directly from licheeRV-nano-greenTarget/start.sh (dynamic ROOT, 5.10.4-tag* compatible).
+set -eu
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="${FLY_CONFIG_FILE:-$ROOT/config.yaml}"
+
+config_error() { echo "CONFIG_ERROR: $*" >&2; exit 2; }
+validate_integer() {
+    key=$1; value=$2; low=$3; high=$4
+    case "$value" in ''|*[!0-9]*) config_error "$key must be an integer ($low..$high)";; esac
+    [ "$value" -ge "$low" ] && [ "$value" -le "$high" ] || config_error "$key outside $low..$high"
+}
+validate_float() {
+    key=$1; value=$2
+    case "$value" in '' ) config_error "$key must be a number";; -*) rest=${value#-};; *) rest=$value;; esac
+    case "$rest" in ''|.|*[!0-9.]*|*.*.*) config_error "$key must be a number (got '$value')";; esac
+}
+
+EXPOSURE_MODE=manual
+MANUAL_EXP_US=3000
+MANUAL_AGAIN=1024
+MANUAL_DGAIN=1024
+MANUAL_ISPGAIN=1024
+AUTO_EXP_MAX_US=0
+AUTO_AGAIN_MAX=0
+AUTO_DGAIN_MAX=0
+AUTO_ISPGAIN_MAX=0
+BLC_MODE=manual
+BLC_R=256
+BLC_GR=256
+BLC_GB=256
+BLC_B=256
+JPEG_QUALITY=85
+RUN_SECONDS=120
+RECORD_ENABLE=false
+RECORDING=0
+WEB_BIND=auto
+DISPLAY_ENABLE=true
+OSD_ENABLE=false
+DETECT_ENABLE=true
+DETECT_STRIDE=1
+CROP_WIDTH=1088
+YOLO_GATE_ENABLE=false
+CAM_FX=1023.2
+CAM_FY=1022.2
+CAM_CX=643.8
+CAM_CY=382.8
+RL_ENABLE=true
+RL_MODEL=best_hier_v3.rlp
+UART_ENABLE=false
+UART_DEVICE=/dev/ttyS1
+UART_BAUD=115200
+UART_RATE_HZ=50
+
+[ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
+while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    line=${line%%#*}
+    case "$line" in *[![:space:]]*) ;; *) continue;; esac
+    case "$line" in *:*) ;; *) config_error "expected key: value in $CONFIG";; esac
+    key=$(printf '%s' "${line%%:*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    value=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    case "$key" in
+        exposure_mode) EXPOSURE_MODE=$value;;
+        manual_exposure_us) MANUAL_EXP_US=$value;;
+        manual_analog_gain_x1024) MANUAL_AGAIN=$value;;
+        manual_digital_gain_x1024) MANUAL_DGAIN=$value;;
+        manual_isp_gain_x1024) MANUAL_ISPGAIN=$value;;
+        auto_exposure_max_us) AUTO_EXP_MAX_US=$value;;
+        auto_analog_gain_max_x1024) AUTO_AGAIN_MAX=$value;;
+        auto_digital_gain_max_x1024) AUTO_DGAIN_MAX=$value;;
+        auto_isp_gain_max_x1024) AUTO_ISPGAIN_MAX=$value;;
+        black_level_mode) BLC_MODE=$value;;
+        black_level_r) BLC_R=$value;;
+        black_level_gr) BLC_GR=$value;;
+        black_level_gb) BLC_GB=$value;;
+        black_level_b) BLC_B=$value;;
+        jpeg_quality) JPEG_QUALITY=$value;;
+        run_seconds) RUN_SECONDS=$value;;
+        record_enable) RECORD_ENABLE=$value;;
+        web_ip) WEB_BIND=$value;;
+        display_enable) DISPLAY_ENABLE=$value;;
+        osd_enable) OSD_ENABLE=$value;;
+        detect_enable) DETECT_ENABLE=$value;;
+        detect_stride) DETECT_STRIDE=$value;;
+        crop_width) CROP_WIDTH=$value;;
+        yolo_gate_enable) YOLO_GATE_ENABLE=$value;;
+        cam_fx) CAM_FX=$value;;
+        cam_fy) CAM_FY=$value;;
+        cam_cx) CAM_CX=$value;;
+        cam_cy) CAM_CY=$value;;
+        rl_enable) RL_ENABLE=$value;;
+        rl_model) RL_MODEL=$value;;
+        uart_enable) UART_ENABLE=$value;;
+        uart_device) UART_DEVICE=$value;;
+        uart_baud) UART_BAUD=$value;;
+        uart_rate_hz) UART_RATE_HZ=$value;;
+        *) config_error "unknown key $key";;
+    esac
+done < "$CONFIG"
+
+validate_integer manual_exposure_us "$MANUAL_EXP_US" 100 10000
+validate_integer jpeg_quality "$JPEG_QUALITY" 75 90
+validate_integer detect_stride "$DETECT_STRIDE" 1 10
+validate_integer crop_width "$CROP_WIDTH" 64 1280
+validate_float cam_fx "$CAM_FX"
+validate_float cam_fy "$CAM_FY"
+validate_float cam_cx "$CAM_CX"
+validate_float cam_cy "$CAM_CY"
+
+case "$RL_MODEL" in
+    /*) RL_MODEL_PATH="$RL_MODEL";;
+    *)  RL_MODEL_PATH="$ROOT/$RL_MODEL";;
+esac
+
+DURATION=${1:-$RUN_SECONDS}
+if [ "$DURATION" = '--check-config' ]; then
+    echo "CONFIG_OK root=$ROOT exp=$EXPOSURE_MODE:${MANUAL_EXP_US}us display=$DISPLAY_ENABLE osd=$OSD_ENABLE record=$RECORD_ENABLE detect=$DETECT_ENABLE rl=$RL_ENABLE($RL_MODEL_PATH) yolo_gate=$YOLO_GATE_ENABLE uart=$UART_ENABLE($UART_DEVICE@$UART_BAUD)"
+    exit 0
+fi
+if [ "$DURATION" = '--recording' ] || [ "$DURATION" = '--recoding' ]; then
+    RECORDING=1
+    DURATION=${2:-$RUN_SECONDS}
+fi
+if [ "$RECORD_ENABLE" = 'true' ]; then
+    RECORDING=1
+fi
+
+export RECORD80_EXPOSURE_MODE="$EXPOSURE_MODE"
+export RECORD80_MANUAL_EXP_US="$MANUAL_EXP_US"
+export RECORD80_MANUAL_AGAIN="$MANUAL_AGAIN"
+export RECORD80_MANUAL_DGAIN="$MANUAL_DGAIN"
+export RECORD80_MANUAL_ISPGAIN="$MANUAL_ISPGAIN"
+export RECORD80_AUTO_EXP_MAX_US="$AUTO_EXP_MAX_US"
+export RECORD80_AUTO_AGAIN_MAX="$AUTO_AGAIN_MAX"
+export RECORD80_AUTO_DGAIN_MAX="$AUTO_DGAIN_MAX"
+export RECORD80_AUTO_ISPGAIN_MAX="$AUTO_ISPGAIN_MAX"
+export RECORD80_BLC_MODE="$BLC_MODE"
+export RECORD80_BLC_R="$BLC_R"
+export RECORD80_BLC_GR="$BLC_GR"
+export RECORD80_BLC_GB="$BLC_GB"
+export RECORD80_BLC_B="$BLC_B"
+export RECORD80_JPEG_QUALITY="$JPEG_QUALITY"
+export DISPLAY_ENABLE="$DISPLAY_ENABLE"
+export OSD_ENABLE="$OSD_ENABLE"
+export DETECT_ENABLE="$DETECT_ENABLE"
+export DETECT_STRIDE="$DETECT_STRIDE"
+export CROP_WIDTH="$CROP_WIDTH"
+export YOLO_GATE_ENABLE="$YOLO_GATE_ENABLE"
+export CAM_FX="$CAM_FX"
+export CAM_FY="$CAM_FY"
+export CAM_CX="$CAM_CX"
+export CAM_CY="$CAM_CY"
+export RL_ENABLE="$RL_ENABLE"
+export RL_MODEL_PATH="$RL_MODEL_PATH"
+export UART_ENABLE="$UART_ENABLE"
+export UART_DEVICE="$UART_DEVICE"
+export UART_BAUD="$UART_BAUD"
+export UART_RATE_HZ="$UART_RATE_HZ"
+
+REG=0x030028c4
+ORIG=0x00200001
+TARGET=0x00210001
+LOCK="$ROOT/.camera.lock"
+LOG=/tmp/rl_vision_camera.log
+CAM_PID=''
+OWN_LOCK=0
+CHANGED=0
+clock() { devmem "$REG" 32; }
+
+finish() {
+    code=$?
+    trap - EXIT INT TERM HUP
+    if [ -n "$CAM_PID" ]; then
+        kill -TERM "$CAM_PID" 2>/dev/null || :
+        wait "$CAM_PID" 2>/dev/null || :
+    fi
+    if [ "$CHANGED" -eq 1 ]; then
+        current=$(clock || echo ERROR)
+        if [ "$current" = "$TARGET" ]; then
+            devmem "$REG" 32 "$ORIG" || echo CLOCK_RESTORE_FAILED
+        fi
+    fi
+    if [ "$OWN_LOCK" -eq 1 ] && [ -d "$LOCK" ]; then
+        rm -f "$LOCK/supervisor.pid" "$LOCK/camera.pid"
+        rmdir "$LOCK" 2>/dev/null || :
+    fi
+    [ "$OWN_LOCK" -eq 1 ] && echo "FINAL_CLOCK=$(clock) LOG=$LOG"
+    exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+[ -x "$ROOT/camera" ] || { echo "Missing $ROOT/camera"; exit 3; }
+case "$(uname -r)" in 5.10.4-tag*) ;; *) echo "WRONG_KERNEL=$(uname -r)"; exit 3;; esac
+if [ -e "$LOCK" ]; then
+    sh "$ROOT/stop.sh" --recover || { echo "CAMERA_IN_USE; run: sh $ROOT/stop.sh"; exit 3; }
+fi
+if pidof camera >/dev/null 2>&1; then
+    echo "CAMERA_IN_USE; run: sh $ROOT/stop.sh"; exit 3
+fi
+
+TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
+[ "$TEMP" -lt 72000 ] || { echo "TOO_HOT_TO_START=$TEMP"; exit 4; }
+[ "$(clock)" = "$ORIG" ] || devmem "$REG" 32 "$ORIG"
+
+mkdir "$LOCK"
+OWN_LOCK=1
+printf '%s\n' "$$" > "$LOCK/supervisor.pid"
+export LD_LIBRARY_PATH=/mnt/system/usr/lib:/mnt/system/usr/lib/3rd:/usr/bin/lib
+export WEB_IP_BIND="$WEB_BIND"
+WEB_IP=0.0.0.0
+
+if [ "$RECORDING" -eq 1 ]; then
+    RECORD_DIR="$ROOT/recordings"
+    mkdir -p "$RECORD_DIR"
+    "$ROOT/camera" "$WEB_IP" "$RECORD_DIR" 80 --recording-internal >"$LOG" 2>&1 &
+else
+    "$ROOT/camera" "$WEB_IP" /tmp 80 >"$LOG" 2>&1 &
+fi
+CAM_PID=$!
+printf '%s\n' "$CAM_PID" > "$LOCK/camera.pid"
+
+sleep 6
+kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_EXITED_EARLY; tail -20 "$LOG"; exit 5; }
+grep -q '^CAMERA_READY' "$LOG" || { echo CAMERA_NOT_READY; tail -20 "$LOG"; exit 5; }
+
+# Boost sensor clock to 36MHz AFTER camera + VI + VENC are initialized (~80fps)
+CHANGED=1
+devmem "$REG" 32 "$TARGET"
+echo "CAMERA_RUNNING fps_target=80 exp=${MANUAL_EXP_US}us display=$DISPLAY_ENABLE osd=$OSD_ENABLE recording=$RECORDING rl=$RL_ENABLE yolo_gate=$YOLO_GATE_ENABLE duration=${DURATION}s"
+[ "$DISPLAY_ENABLE" = "true" ] && echo "WEB_READY http://<board-ip>:8081/  (snapshot: /snapshot.jpg)"
+[ "$RECORDING" -eq 1 ] && echo "RECORDING_DIR=$ROOT/recordings"
+
+START=$(date +%s)
+LAST_STATS=''
+while [ "$DURATION" -eq 0 ] || [ $(( $(date +%s) - START )) -lt "$DURATION" ]; do
+    sleep 2
+    kill -0 "$CAM_PID" 2>/dev/null || { echo CAMERA_CRASH; tail -20 "$LOG"; exit 6; }
+    TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
+    [ "$TEMP" -lt 75000 ] || { echo "TEMP_LIMIT=$TEMP"; exit 7; }
+    NEW_STATS=$(grep '^capture_frames=' "$LOG" | tail -n 1 || :)
+    if [ -n "$NEW_STATS" ] && [ "$NEW_STATS" != "$LAST_STATS" ]; then
+        echo "$NEW_STATS"
+        LAST_STATS="$NEW_STATS"
+    fi
+done
+echo TEST_COMPLETED

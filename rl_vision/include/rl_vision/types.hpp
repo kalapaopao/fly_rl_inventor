@@ -12,6 +12,7 @@ enum class PixelFormat : uint8_t {
     kI420 = 1,   // Y plane (W*H) + U plane (W*H/4) + V plane (W*H/4)
     kRGB888 = 2, // Interleaved R, G, B (W*H*3)
     kBGR888 = 3, // Interleaved B, G, R (W*H*3)
+    kNV12 = 4,   // Y plane (W*H) + interleaved UV plane (W*H/2) — SG2002 VI native format
 };
 
 /// Non-owning view over a camera frame buffer (zero-copy).

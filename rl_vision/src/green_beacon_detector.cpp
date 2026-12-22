@@ -17,7 +17,7 @@ GreenBeaconDetector::GreenBeaconDetector(const DetectorConfig& cfg) : cfg_(cfg) 
 
 GreenBeaconDetector::PixelClass GreenBeaconDetector::classify_pixel(
     const ImageView& img, int x, int y, uint8_t& weight_out) const {
-    if (img.format == PixelFormat::kNV21) {
+    if (img.format == PixelFormat::kNV21 || img.format == PixelFormat::kNV12) {
         const int y_val = img.data0[y * img.stride0 + x];
         if (y_val < cfg_.yuv_y_min) {
             weight_out = 0;
@@ -25,9 +25,11 @@ GreenBeaconDetector::PixelClass GreenBeaconDetector::classify_pixel(
         }
         const int uv_row = (y >> 1) * img.stride1;
         const int uv_col = (x & ~1);
-        // NV21: interleaved V, U
-        const int v_val = img.data1[uv_row + uv_col];
-        const int u_val = img.data1[uv_row + uv_col + 1];
+        // NV21: interleaved V, U; NV12: interleaved U, V
+        const int b0 = img.data1[uv_row + uv_col];
+        const int b1 = img.data1[uv_row + uv_col + 1];
+        const int u_val = (img.format == PixelFormat::kNV12) ? b0 : b1;
+        const int v_val = (img.format == PixelFormat::kNV12) ? b1 : b0;
 
         const int excess = (128 - u_val) + (128 - v_val);
         if (u_val <= cfg_.yuv_u_max && v_val <= cfg_.yuv_v_max &&
@@ -295,7 +297,7 @@ DetectionResult GreenBeaconDetector::detect(const ImageView& img, const SearchPr
     if (!cfg_.enabled || img.width <= 0 || img.height <= 0 || img.data0 == nullptr) {
         return empty;
     }
-    if (img.format == PixelFormat::kNV21 && img.data1 == nullptr) {
+    if ((img.format == PixelFormat::kNV21 || img.format == PixelFormat::kNV12) && img.data1 == nullptr) {
         return empty;
     }
     if (img.format == PixelFormat::kI420 && (img.data1 == nullptr || img.data2 == nullptr)) {

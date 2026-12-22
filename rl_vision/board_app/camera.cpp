@@ -1,0 +1,611 @@
+// Unified LicheeRV Nano (SG2002) 80fps GC4653 Camera + RL Vision + RL Policy + UART v2.
+// Built directly on the verified 79.95fps VI + threaded hardware VENC + HTTP :8081 + MJPEG AVI
+// architecture of licheeRV-nano-greenTarget, upgraded with:
+//   - rl_vision::RlVisionFrontend (NV12 zero-copy traditional green beacon + 2D Kalman + v3 features)
+//   - Reserved rl_vision::YoloGate hook (yolo_gate_enable in config.yaml, default false)
+//   - rl_vision::RlPolicyRunner (50Hz Stage 1+2 Hierarchical RL policy, best_hier_v3.rlp)
+//   - rl_vision::UartV2Serial (/dev/ttyS1 bidirectional CMD 0x01/0x02/0x03/0x04)
+//   - Clean osd_enable switch in config.yaml (false = zero boxes burned into dataset recordings)
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "avi_mjpeg.h"
+#include "rl_vision/rl_policy_runner.hpp"
+#include "rl_vision/rl_vision_frontend.hpp"
+#include "rl_vision/uart_v2_codec.hpp"
+#include "uart_serial_posix.hpp"
+
+extern "C" {
+#include "sample_comm.h"
+#include <cvi_sys.h>
+#include "cvi_venc.h"
+#include "cvi_isp.h"
+#include "cvi_ae.h"
+}
+
+namespace {
+
+// Cached virtual-address table for fixed VI VB pool physical addresses
+struct VaCache { CVI_U64 phy; unsigned len; unsigned char* va; };
+VaCache g_va[16];
+int g_va_n = 0;
+unsigned long g_map_miss = 0;
+
+unsigned char* map_cached(CVI_U64 phy, unsigned len) {
+    for (int i = 0; i < g_va_n; ++i) {
+        if (g_va[i].phy == phy && g_va[i].len == len) return g_va[i].va;
+    }
+    unsigned char* v = static_cast<unsigned char*>(CVI_SYS_MmapCache(phy, len));
+    if (v && g_va_n < 16) {
+        g_va[g_va_n++] = VaCache{phy, len, v};
+    }
+    ++g_map_miss;
+    return v;
+}
+
+bool env_u32(const char* name, unsigned fallback, unsigned low, unsigned high, unsigned& out) {
+    const char* s = getenv(name);
+    if (!s) { out = fallback; return true; }
+    if (!*s) return false;
+    errno = 0; char* end = nullptr;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || *end || v < low || v > high) return false;
+    out = static_cast<unsigned>(v);
+    return true;
+}
+
+bool env_f32(const char* name, float fallback, float low, float high, float& out) {
+    const char* s = getenv(name);
+    if (!s) { out = fallback; return true; }
+    if (!*s) return false;
+    errno = 0; char* end = nullptr;
+    double v = strtod(s, &end);
+    if (errno || *end || v < low || v > high) return false;
+    out = static_cast<float>(v);
+    return true;
+}
+
+bool env_flag(const char* name, bool fallback, bool& out) {
+    const char* s = getenv(name);
+    if (!s) { out = fallback; return true; }
+    if (!*s) return false;
+    if (!strcmp(s, "1") || !strcasecmp(s, "true") || !strcasecmp(s, "on") || !strcasecmp(s, "yes")) { out = true; return true; }
+    if (!strcmp(s, "0") || !strcasecmp(s, "false") || !strcasecmp(s, "off") || !strcasecmp(s, "no")) { out = false; return true; }
+    return false;
+}
+
+std::atomic<int> running(1);
+std::mutex jpeg_mutex;
+std::vector<unsigned char> latest;
+unsigned long generation = 0;
+
+std::mutex input_mutex;
+VIDEO_FRAME_INFO_S pending{};
+bool has_pending = false;
+
+std::atomic<unsigned long> encoded(0), errors(0);
+std::atomic<unsigned long> network_sent(0), network_bytes(0), preview_replaced(0);
+bool recording_enabled = false;
+bool g_display_on = true;
+bool g_osd_on = false;
+bool g_detect_on = true;
+bool g_rl_on = true;
+bool g_yolo_gate_on = false;
+unsigned g_detect_stride = 1;
+unsigned g_crop_width = 1088;
+std::string recording_dir;
+std::atomic<int> recording_failed(0);
+AviMjpegWriter avi;
+
+void stop_sig(int) { running = 0; }
+double now_s() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+bool sendall(int fd, const void* ptr, size_t n) {
+    const char* p = static_cast<const char*>(ptr);
+    while (running && n) {
+        ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
+        if (r > 0) { p += r; n -= static_cast<size_t>(r); }
+        else if (r < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return !n;
+}
+
+void http_client(int fd) {
+    timeval timeout{1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    int sndbuf = 128 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    char request[2048]{};
+    ssize_t n = recv(fd, request, sizeof(request) - 1, 0);
+    if (n <= 0) { close(fd); return; }
+    const bool snapshot = (strncmp(request, "GET /snapshot.jpg ", 18) == 0 || strncmp(request, "GET /snap.jpg ", 14) == 0);
+    const bool stream = (strncmp(request, "GET /live.mjpg ", 15) == 0 || strncmp(request, "GET /stream ", 12) == 0);
+    if (!snapshot && !stream) {
+        const char page[] = R"PAGE(<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LicheeRV Nano | GC4653 RL Vision</title>
+<style>body{margin:0;background:#111923;color:#eef5ff;font:16px sans-serif}main{max-width:1280px;margin:auto;padding:16px}h2{font-size:20px}img{width:100%;height:auto;background:#000}small{color:#aebeca}</style>
+<main><h2>GC4653 · 1280 × 720 · 80 FPS (RL Vision)</h2>
+<img src="/live.mjpg" alt="摄像头实时画面">
+<p><small>参数由 config.yaml 控制（osd_enable / record_enable / rl_enable / yolo_gate_enable）。单帧抓拍：<a href="/snapshot.jpg" style="color:#6cf">/snapshot.jpg</a></small></p></main></html>)PAGE";
+        const char header[] = "HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        sendall(fd, header, sizeof(header) - 1);
+        sendall(fd, page, sizeof(page) - 1);
+        close(fd);
+        return;
+    }
+    if (stream) {
+        const char hdr[] = "HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache\r\nPragma: no-cache\r\nConnection: close\r\n\r\n";
+        if (!sendall(fd, hdr, sizeof(hdr) - 1)) { close(fd); return; }
+    }
+    unsigned long seen = 0;
+    while (running) {
+        std::vector<unsigned char> jpg;
+        { std::lock_guard<std::mutex> guard(jpeg_mutex); if (generation != seen) { seen = generation; jpg = latest; } }
+        if (jpg.empty()) { usleep(5000); continue; }
+        char hdr[256];
+        int count = snprintf(hdr, sizeof(hdr), snapshot
+            ? "HTTP/1.0 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            : "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n", jpg.size());
+        if (count <= 0 || !sendall(fd, hdr, static_cast<size_t>(count)) || !sendall(fd, jpg.data(), jpg.size())) break;
+        ++network_sent;
+        network_bytes += jpg.size();
+        if (snapshot) break;
+        if (!sendall(fd, "\r\n", 2)) break;
+        usleep(50000); // ~20fps network preview; hardware VENC + AVI runs independently at full 80fps
+    }
+    close(fd);
+}
+
+void http_server(int server) {
+    struct ClientSlot { std::thread worker; std::atomic<bool> active{false}; };
+    ClientSlot slots[4];
+    while (running) {
+        pollfd p{server, POLLIN, 0};
+        if (poll(&p, 1, 100) <= 0) continue;
+        int fd = accept(server, nullptr, nullptr);
+        if (fd < 0) continue;
+        ClientSlot* slot = nullptr;
+        for (auto& c : slots) {
+            if (!c.active.load()) {
+                if (c.worker.joinable()) c.worker.join();
+                slot = &c;
+                break;
+            }
+        }
+        if (!slot) {
+            const char busy[] = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sendall(fd, busy, sizeof(busy) - 1);
+            close(fd);
+            continue;
+        }
+        slot->active = true;
+        slot->worker = std::thread([fd, slot]() { http_client(fd); slot->active = false; });
+    }
+    close(server);
+    for (auto& s : slots) if (s.worker.joinable()) s.worker.join();
+}
+
+void encoder_worker() {
+    while (running) {
+        VIDEO_FRAME_INFO_S frame{};
+        bool got = false;
+        { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { frame = pending; has_pending = false; got = true; } }
+        if (!got) { usleep(1000); continue; }
+        VENC_RECV_PIC_PARAM_S receive{};
+        receive.s32RecvPicNum = 1;
+        int e = CVI_VENC_StartRecvFrame(0, &receive);
+        if (!e) e = CVI_VENC_SendFrame(0, &frame, 1000);
+        if (!e) {
+            VENC_PACK_S packets[64]{};
+            VENC_STREAM_S stream{};
+            stream.pstPack = packets;
+            stream.u32PackCount = 64;
+            e = CVI_VENC_GetStream(0, &stream, 1000);
+            if (!e) {
+                std::vector<unsigned char> jpg;
+                for (unsigned i = 0; i < stream.u32PackCount; ++i) {
+                    const auto& p = packets[i];
+                    if (p.pu8Addr && p.u32Len >= p.u32Offset) {
+                        jpg.insert(jpg.end(), p.pu8Addr + p.u32Offset, p.pu8Addr + p.u32Len);
+                    }
+                }
+                CVI_VENC_ReleaseStream(0, &stream);
+                if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) {
+                    e = -1;
+                } else {
+                    if (recording_enabled && !avi.write(recording_dir, jpg.data(), jpg.size(), frame.stVFrame.u64PTS)) {
+                        recording_failed = 1;
+                        running = 0;
+                    }
+                    { std::lock_guard<std::mutex> guard(jpeg_mutex); latest.swap(jpg); ++generation; }
+                    ++encoded;
+                }
+            }
+        }
+        CVI_VENC_StopRecvFrame(0);
+        CVI_VI_ReleaseChnFrame(0, 0, &frame);
+        if (e) { ++errors; fprintf(stderr, "VENC encode rc=0x%x\n", e); if (errors >= 5) running = 0; }
+    }
+    std::lock_guard<std::mutex> guard(input_mutex);
+    if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); has_pending = false; }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 4 || argc > 5) {
+        fprintf(stderr, "Usage: %s <web_ip> <record_dir> <fps_mode> [--recording-internal]\n", argv[0]);
+        return 2;
+    }
+    if (argc == 5) {
+        if (strcmp(argv[4], "--recording-internal") != 0) return 2;
+        recording_enabled = true;
+        recording_dir = argv[2];
+    }
+
+    // Parse environment variables populated by start.sh from config.yaml
+    if (!env_flag("DISPLAY_ENABLE", true, g_display_on) ||
+        !env_flag("OSD_ENABLE", false, g_osd_on) ||
+        !env_flag("DETECT_ENABLE", true, g_detect_on) ||
+        !env_flag("RL_ENABLE", true, g_rl_on) ||
+        !env_flag("YOLO_GATE_ENABLE", false, g_yolo_gate_on) ||
+        !env_u32("DETECT_STRIDE", 1, 1, 10, g_detect_stride) ||
+        !env_u32("CROP_WIDTH", 1088, 64, 1280, g_crop_width)) {
+        fprintf(stderr, "Invalid RL/Vision env parameter\n");
+        return 2;
+    }
+
+    float cam_fx = 1023.2f, cam_fy = 1022.2f, cam_cx = 643.8f, cam_cy = 382.8f;
+    if (!env_f32("CAM_FX", 1023.2f, 100.0f, 10000.0f, cam_fx) ||
+        !env_f32("CAM_FY", 1022.2f, 100.0f, 10000.0f, cam_fy) ||
+        !env_f32("CAM_CX", 643.8f, 0.0f, 2560.0f, cam_cx) ||
+        !env_f32("CAM_CY", 382.8f, 0.0f, 1440.0f, cam_cy)) {
+        fprintf(stderr, "Invalid camera intrinsics\n");
+        return 2;
+    }
+
+    bool uart_enable = false;
+    unsigned uart_baud = 115200, uart_rate_hz = 50;
+    const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
+    const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
+    if (!env_flag("UART_ENABLE", false, uart_enable) ||
+        !env_u32("UART_BAUD", 115200, 9600, 4000000, uart_baud) ||
+        !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
+        fprintf(stderr, "Invalid UART env parameter\n");
+        return 2;
+    }
+
+    const char* exposure_mode = getenv("RECORD80_EXPOSURE_MODE") ? getenv("RECORD80_EXPOSURE_MODE") : "manual";
+    const char* blc_mode = getenv("RECORD80_BLC_MODE") ? getenv("RECORD80_BLC_MODE") : "manual";
+    unsigned blc_r, blc_gr, blc_gb, blc_b;
+    unsigned quality, auto_exp, auto_again, auto_dgain, auto_ispgain;
+    unsigned manual_exp, manual_again, manual_dgain, manual_ispgain;
+    if (!env_u32("RECORD80_BLC_R", 256, 0, 4095, blc_r) ||
+        !env_u32("RECORD80_BLC_GR", 256, 0, 4095, blc_gr) ||
+        !env_u32("RECORD80_BLC_GB", 256, 0, 4095, blc_gb) ||
+        !env_u32("RECORD80_BLC_B", 256, 0, 4095, blc_b) ||
+        !env_u32("RECORD80_JPEG_QUALITY", 85, 75, 90, quality) ||
+        !env_u32("RECORD80_AUTO_EXP_MAX_US", 0, 0, 10000, auto_exp) ||
+        !env_u32("RECORD80_AUTO_AGAIN_MAX", 0, 0, 16384, auto_again) ||
+        !env_u32("RECORD80_AUTO_DGAIN_MAX", 0, 0, 4096, auto_dgain) ||
+        !env_u32("RECORD80_AUTO_ISPGAIN_MAX", 0, 0, 4096, auto_ispgain) ||
+        !env_u32("RECORD80_MANUAL_EXP_US", 3000, 100, 10000, manual_exp) ||
+        !env_u32("RECORD80_MANUAL_AGAIN", 1024, 1024, 16384, manual_again) ||
+        !env_u32("RECORD80_MANUAL_DGAIN", 1024, 1024, 4096, manual_dgain) ||
+        !env_u32("RECORD80_MANUAL_ISPGAIN", 1024, 1024, 4096, manual_ispgain)) {
+        fprintf(stderr, "Invalid RECORD80 tuning value\n");
+        return 2;
+    }
+
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    signal(SIGPIPE, SIG_IGN);
+
+    // 1. Load RL Policy if enabled
+    rl_vision::RlPolicyRunner policy;
+    if (g_rl_on) {
+        std::string err;
+        if (!rl_model_path || !*rl_model_path || !policy.load(rl_model_path, &err)) {
+            fprintf(stderr, "RL_POLICY_LOAD_FAILED: %s\n", err.c_str());
+            return 3;
+        }
+        const auto& pm = policy.meta();
+        printf("RL_POLICY_READY model=%s fv=%u outer=%u->%u->2 inner=%u->%u->4 mixer=v%u limit=%.1fdeg\n",
+               rl_model_path, pm.outer_feature_version,
+               pm.outer_actor_dim, pm.outer_hidden_dim,
+               pm.inner_actor_dim, pm.inner_hidden_dim,
+               pm.mixer_version, pm.servo_limit_deg);
+    }
+
+    // 2. Initialize RL Vision Frontend (traditional green beacon + Kalman; YoloGate interface preserved)
+    rl_vision::RlVisionConfig vcfg{};
+    vcfg.camera.fx = cam_fx;
+    vcfg.camera.fy = cam_fy;
+    vcfg.camera.cx = cam_cx;
+    vcfg.camera.cy = cam_cy;
+    vcfg.camera.crop_width = static_cast<int>(g_crop_width);
+    vcfg.detector.full_frame_stride = 4; // Coarse 4x full-frame scan (~3ms) + automatic stride=1 refine -> full 80fps!
+    vcfg.yolo_gate.enabled = g_yolo_gate_on;
+    if (policy.is_loaded()) {
+        vcfg.invert_180 = policy.meta().invert_180;
+        vcfg.cam_pitch_nom_deg = policy.meta().cam_pitch_nom_deg;
+        vcfg.cam_yaw_nom_deg = policy.meta().cam_yaw_nom_deg;
+        vcfg.outer_feature_version = static_cast<int>(policy.meta().outer_feature_version);
+    }
+    rl_vision::RlVisionFrontend vision(vcfg);
+
+    // 3. Open UART v2 serial port if enabled
+    rl_vision::UartV2Serial uart;
+    if (uart_enable) {
+        if (!uart.open_port(uart_dev, static_cast<int>(uart_baud))) {
+            fprintf(stderr, "UART_OPEN_FAILED dev=%s baud=%u\n", uart_dev, uart_baud);
+            return 3;
+        }
+        printf("UART_V2_READY dev=%s baud=%u rate=%uHz\n", uart_dev, uart_baud, uart_rate_hz);
+    }
+
+    // 4. Bind HTTP preview socket (port 8081) BEFORE VI/VENC init (exact greenTarget order)
+    int server = -1;
+    if (g_display_on) {
+        server = socket(AF_INET, SOCK_STREAM, 0);
+        if (server < 0) return 2;
+        int reuse = 1;
+        setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(8081);
+        const char* web_ip = getenv("WEB_IP_BIND") ? getenv("WEB_IP_BIND") : argv[1];
+        if (!strcmp(web_ip, "auto") || !strcmp(web_ip, "0.0.0.0")) address.sin_addr.s_addr = INADDR_ANY;
+        else if (inet_pton(AF_INET, web_ip, &address.sin_addr) != 1) { perror("HTTP parse"); close(server); return 2; }
+        if (bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) || listen(server, 4)) {
+            perror("HTTP bind");
+            close(server);
+            return 2;
+        }
+        printf("WEB_BIND ip=%s port=8081\n", web_ip);
+    }
+
+    // 5. Initialize SG2002 GC4653 720P_60FPS (+36MHz clock -> ~80fps) VI + VENC
+    SAMPLE_INI_CFG_S ini{};
+    SAMPLE_VI_CONFIG_S cfg{};
+    if (SAMPLE_COMM_VI_ParseIni(&ini)) { if (server >= 0) close(server); return 3; }
+    ini.enSnsType[0] = GCORE_GC4653_MIPI_720P_60FPS_10BIT;
+    CVI_VI_SetDevNum(ini.devNum);
+    if (SAMPLE_COMM_VI_IniToViCfg(&ini, &cfg)) { if (server >= 0) close(server); return 3; }
+
+    SIZE_S size{1280, 720};
+    if (SAMPLE_PLAT_SYS_INIT(size)) { if (server >= 0) close(server); return 4; }
+    if (SAMPLE_PLAT_VI_INIT(&cfg)) { SAMPLE_COMM_SYS_Exit(); if (server >= 0) close(server); return 5; }
+
+    signal(SIGTERM, stop_sig);
+    signal(SIGINT, stop_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    VI_CHN_ATTR_S vi{};
+    int rc = CVI_VI_GetChnAttr(0, 0, &vi);
+    vi.u32Depth = 2;
+    if (!rc) rc = CVI_VI_SetChnAttr(0, 0, &vi);
+
+    VENC_CHN_ATTR_S attr{};
+    attr.stVencAttr.enType = PT_JPEG;
+    attr.stVencAttr.u32MaxPicWidth = attr.stVencAttr.u32PicWidth = size.u32Width;
+    attr.stVencAttr.u32MaxPicHeight = attr.stVencAttr.u32PicHeight = size.u32Height;
+    attr.stVencAttr.u32BufSize = 2 * 1024 * 1024;
+    attr.stVencAttr.bByFrame = CVI_TRUE;
+    attr.stVencAttr.stAttrJpege.bSupportDCF = CVI_FALSE;
+    attr.stVencAttr.stAttrJpege.stMPFCfg.u8LargeThumbNailNum = 0;
+    attr.stVencAttr.stAttrJpege.enReceiveMode = VENC_PIC_RECEIVE_SINGLE;
+    attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
+
+    bool created = false;
+    if (g_display_on || recording_enabled) {
+        if (!rc) { rc = CVI_VENC_CreateChn(0, &attr); created = (rc == 0); }
+        if (!rc) {
+            VENC_JPEG_PARAM_S jpeg{};
+            rc = CVI_VENC_GetJpegParam(0, &jpeg);
+            if (!rc) { jpeg.u32Qfactor = quality; rc = CVI_VENC_SetJpegParam(0, &jpeg); }
+        }
+        if (rc) running = 0;
+    }
+
+    std::thread server_thread;
+    std::thread encoder_thread;
+    if (g_display_on && server >= 0) server_thread = std::thread(http_server, server);
+    if (created) encoder_thread = std::thread(encoder_worker);
+
+    printf("CAMERA_READY display=%s osd=%s recorder=%s detect=%s rl=%s yolo_gate=%s\n",
+           g_display_on ? "on" : "off", g_osd_on ? "on" : "off",
+           recording_enabled ? "on" : "off", g_detect_on ? "on" : "off",
+           g_rl_on ? "on" : "off", g_yolo_gate_on ? "on" : "off");
+
+    unsigned long count = 0, dups = 0, timeouts = 0, frame_idx = 0;
+    unsigned long det_calls = 0, det_hits = 0, rl_steps = 0;
+    double vis_ms_sum = 0.0, rl_ms_sum = 0.0;
+    uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
+    double start = now_s(), first = 0.0, last = 0.0, report = start, next_rl_t = start;
+    unsigned long last_encoded = 0, last_frame_count = 0;
+    bool diag_applied = false, tuning_failed = false;
+    uint8_t uart_seq = 0;
+    const double rl_dt = 1.0 / static_cast<double>(uart_rate_hz);
+
+    rl_vision::VisionFrameOutput last_vout{};
+    rl_vision::RlPolicyOutput last_rout{};
+
+    while (running) {
+        VIDEO_FRAME_INFO_S frame{};
+        if (CVI_VI_GetChnFrame(0, 0, &frame, 1000)) { if (running) ++timeouts; continue; }
+        const double t = now_s();
+
+        if (!diag_applied && t - start > 2.0) {
+            diag_applied = true;
+            ISP_EXPOSURE_ATTR_S ae{};
+            int ae_rc = CVI_ISP_GetExposureAttr(0, &ae);
+            if (!ae_rc && !strcmp(exposure_mode, "manual")) {
+                ae.enOpType = OP_TYPE_MANUAL;
+                ae.stManual.enGainType = AE_TYPE_GAIN;
+                ae.stManual.enExpTimeOpType = ae.stManual.enAGainOpType =
+                    ae.stManual.enDGainOpType = ae.stManual.enISPDGainOpType = OP_TYPE_MANUAL;
+                ae.stManual.u32ExpTime = manual_exp;
+                ae.stManual.u32AGain = manual_again;
+                ae.stManual.u32DGain = manual_dgain;
+                ae.stManual.u32ISPDGain = manual_ispgain;
+                ae_rc = CVI_ISP_SetExposureAttr(0, &ae);
+                printf("EXPOSURE_SET us=%u again=%u dgain=%u isp_gain=%u rc=%x\n",
+                       manual_exp, manual_again, manual_dgain, manual_ispgain, ae_rc);
+            } else if (!ae_rc && !strcmp(exposure_mode, "auto")) {
+                ae.enOpType = OP_TYPE_AUTO;
+                if (auto_exp) { ae.stAuto.stExpTimeRange.u32Max = auto_exp; if (ae.stAuto.stExpTimeRange.u32Min > auto_exp) ae.stAuto.stExpTimeRange.u32Min = auto_exp; }
+                ae_rc = CVI_ISP_SetExposureAttr(0, &ae);
+                printf("RECORD80_AE_AUTO_LIMIT exp_max=%u again_max=%u dgain_max=%u isp_gain_max=%u rc=0x%x\n",
+                       auto_exp, auto_again, auto_dgain, auto_ispgain, ae_rc);
+            }
+            if (ae_rc) { tuning_failed = true; running = 0; }
+            if (!strcmp(blc_mode, "manual")) {
+                ISP_BLACK_LEVEL_ATTR_S blc{};
+                if (CVI_ISP_GetBlackLevelAttr(0, &blc) == 0) {
+                    blc.Enable = CVI_TRUE; blc.enOpType = OP_TYPE_MANUAL;
+                    blc.stManual.OffsetR = blc_r; blc.stManual.OffsetGr = blc_gr;
+                    blc.stManual.OffsetGb = blc_gb; blc.stManual.OffsetB = blc_b;
+                    CVI_ISP_SetBlackLevelAttr(0, &blc);
+                }
+            }
+        }
+
+        if (t - start < 4.0) { CVI_VI_ReleaseChnFrame(0, 0, &frame); continue; }
+        if (!count) { first = t; firstpts = frame.stVFrame.u64PTS; last_win_pts = firstpts; report = t; next_rl_t = t; }
+        else if (frame.stVFrame.u64PTS <= lastpts) ++dups;
+        last = t; lastpts = frame.stVFrame.u64PTS; ++count;
+
+        const unsigned W = frame.stVFrame.u32Width, H = frame.stVFrame.u32Height;
+        const bool do_detect = g_detect_on && ((frame_idx++ % g_detect_stride) == 0);
+        if (do_detect) {
+            const unsigned sy = frame.stVFrame.u32Length[0] ? frame.stVFrame.u32Length[0] : frame.stVFrame.u32Stride[0] * H;
+            const unsigned su = frame.stVFrame.u32Length[1] ? frame.stVFrame.u32Length[1] : frame.stVFrame.u32Stride[1] * ((H + 1) / 2);
+            unsigned char* y_va = map_cached(frame.stVFrame.u64PhyAddr[0], sy);
+            unsigned char* uv_va = map_cached(frame.stVFrame.u64PhyAddr[1], su);
+            if (y_va && uv_va) {
+                CVI_SYS_IonInvalidateCache(frame.stVFrame.u64PhyAddr[0], y_va, sy);
+                CVI_SYS_IonInvalidateCache(frame.stVFrame.u64PhyAddr[1], uv_va, su);
+
+                rl_vision::ImageView img{};
+                img.format = rl_vision::PixelFormat::kNV12;
+                img.width = static_cast<int>(W);
+                img.height = static_cast<int>(H);
+                img.data0 = y_va;
+                img.data1 = uv_va;
+                img.stride0 = static_cast<int>(frame.stVFrame.u32Stride[0]);
+                img.stride1 = static_cast<int>(frame.stVFrame.u32Stride[1]);
+                img.crop_width = static_cast<int>(g_crop_width);
+
+                const double tv0 = now_s();
+                last_vout = vision.process_frame(img, t);
+                vis_ms_sum += (now_s() - tv0) * 1000.0;
+                ++det_calls;
+                if (last_vout.detection.detected) ++det_hits;
+
+                // Optional OSD box (OFF when osd_enable: false so recorded AVI is 100% clean)
+                if (g_osd_on && (g_display_on || recording_enabled) && last_vout.detection.detected) {
+                    const int cxp = static_cast<int>(std::lround(last_vout.detection.u_px));
+                    const int cyp = static_cast<int>(std::lround(last_vout.detection.v_px));
+                    int rp = static_cast<int>(std::lround(last_vout.detection.radius_px)) + 8;
+                    if (rp < 14) rp = 14;
+                    const int x0 = std::max(0, cxp - rp), x1 = std::min(static_cast<int>(W) - 2, cxp + rp);
+                    const int y0 = std::max(0, cyp - rp), y1 = std::min(static_cast<int>(H) - 2, cyp + rp);
+                    const unsigned ystride = frame.stVFrame.u32Stride[0];
+                    for (int k = 0; k < 3; ++k) {
+                        const int ya = y0 + k, yb = y1 - k, xa = x0 + k, xb = x1 - k;
+                        if (ya >= 0 && ya < static_cast<int>(H)) for (int x = x0; x <= x1; ++x) y_va[static_cast<size_t>(ya) * ystride + x] = 255;
+                        if (yb >= 0 && yb < static_cast<int>(H)) for (int x = x0; x <= x1; ++x) y_va[static_cast<size_t>(yb) * ystride + x] = 255;
+                        if (xa >= 0 && xa < static_cast<int>(W)) for (int y = y0; y <= y1; ++y) y_va[static_cast<size_t>(y) * ystride + xa] = 255;
+                        if (xb >= 0 && xb < static_cast<int>(W)) for (int y = y0; y <= y1; ++y) y_va[static_cast<size_t>(y) * ystride + xb] = 255;
+                    }
+                    CVI_SYS_IonFlushCache(frame.stVFrame.u64PhyAddr[0], y_va, sy);
+                }
+            }
+        }
+
+        // Hand off frame to async hardware VENC thread (or release immediately in combat mode)
+        if (created) {
+            std::lock_guard<std::mutex> guard(input_mutex);
+            if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); ++preview_replaced; }
+            pending = frame;
+            has_pending = true;
+        } else {
+            CVI_VI_ReleaseChnFrame(0, 0, &frame);
+        }
+
+        // Poll STM32 UART RX
+        if (uart.is_open()) uart.poll_rx();
+
+        // 50Hz RL Policy inference + UART v2 TX
+        if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
+            while (next_rl_t <= t) next_rl_t += rl_dt;
+            rl_vision::ImuSample imu{};
+            bool on_rail = false;
+            if (uart.has_mcu()) {
+                imu = rl_vision::mcu_payload_to_imu(uart.last_mcu());
+                on_rail = (uart.last_mcu().state == 0);
+            } else {
+                imu.g_body[2] = -1.0f;
+            }
+            const double tr0 = now_s();
+            last_rout = policy.step(vision, imu, on_rail, static_cast<float>(rl_dt), t);
+            rl_ms_sum += (now_s() - tr0) * 1000.0;
+            ++rl_steps;
+
+            if (uart.is_open()) {
+                uart.send_frame(rl_vision::uart_v2::encode_servo(uart_seq++, static_cast<uint16_t>(rl_dt * 1000.0), last_rout.fin_deg, policy.meta().servo_limit_deg));
+                uart.send_frame(rl_vision::uart_v2::encode_target(uart_seq++, last_vout.uart_telemetry));
+            }
+        }
+
+        if (t - report >= 5.0 && count > 1) {
+            const unsigned long enc = encoded.load();
+            const double dt_w = t - report;
+            const double wfps = static_cast<double>(count - last_frame_count) / dt_w;
+            const double wpts = (last_win_pts && lastpts > last_win_pts)
+                ? static_cast<double>(count - last_frame_count) * 1e6 / static_cast<double>(lastpts - last_win_pts) : 0.0;
+            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f fins=(%+.1f,%+.1f,%+.1f,%+.1f) uart_tx=%llu rx_mcu=%llu\n",
+                   count, wfps, wpts, dups, enc, (enc - last_encoded) / dt_w,
+                   det_calls ? (vis_ms_sum / det_calls) : 0.0,
+                   rl_steps ? (rl_ms_sum / rl_steps) : 0.0,
+                   det_hits, det_calls, last_vout.rl_obs.dx, last_vout.rl_obs.dy,
+                   last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3],
+                   static_cast<unsigned long long>(uart.tx_frames()),
+                   static_cast<unsigned long long>(uart.rx_mcu_frames()));
+            last_frame_count = count; last_win_pts = lastpts; last_encoded = enc;
+            det_calls = 0; det_hits = 0; vis_ms_sum = 0.0; rl_steps = 0; rl_ms_sum = 0.0;
+            report = t;
+        }
+    }
+
+    if (encoder_thread.joinable()) encoder_thread.join();
+    uart.close_port();
+    if (recording_enabled && !avi.finish()) recording_failed = 1;
+    { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); has_pending = false; } }
+    if (server_thread.joinable()) server_thread.join();
+    if (created) { CVI_VENC_StopRecvFrame(0); CVI_VENC_DestroyChn(0); }
+    SAMPLE_COMM_VI_DestroyIsp(&cfg);
+    SAMPLE_COMM_VI_DestroyVi(&cfg);
+    SAMPLE_COMM_SYS_Exit();
+    printf("stopped frames=%lu encoded=%lu errors=%lu tuning_failed=%d recording_failed=%d\n",
+           count, encoded.load(), errors.load(), tuning_failed ? 1 : 0, recording_failed.load());
+    return (rc || errors || tuning_failed || recording_failed) ? 1 : 0;
+}
