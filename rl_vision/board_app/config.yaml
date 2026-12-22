@@ -1,10 +1,12 @@
 # rl_vision / GC4653 板端调参配置（沿用 licheeRV-nano-greenTarget 风格）
 # 修改后重新运行 sh start.sh 生效；sh start.sh --check-config 可校验配置。
 
-# ---- 曝光与增益（与仿真 front_camera.json 的 3000us 对齐）----
+# ---- 曝光与增益（高速飞行防拖影 + 看清基地轮廓推荐配置）----
 exposure_mode: manual
-manual_exposure_us: 3000
-manual_analog_gain_x1024: 1024
+# 2000~3000us：20m/s 飞行与 60deg/s 机动下拖影 <= 2~3px；绝不建议超过 4000us
+manual_exposure_us: 2500
+# 优先加模拟增益提亮基地轮廓（2048=2x, 3072=3x），无运动拖影；dgain/ispgain 保持 1024
+manual_analog_gain_x1024: 2048
 manual_digital_gain_x1024: 1024
 manual_isp_gain_x1024: 1024
 
@@ -18,9 +20,13 @@ black_level_r: 256
 black_level_gr: 256
 black_level_gb: 256
 black_level_b: 256
+# false = 关闭 ISP 3D 时域降噪（TNR），彻底消除高速运动时的重影与涂抹感
+tnr_enable: false
 
 # ---- 网页预览与录像 ----
-jpeg_quality: 85
+jpeg_quality: 90
+# 网页预览帧率上限（10..60；默认 30fps 更顺滑，不影响板端 80fps 采集与录像）
+web_fps: 30
 run_seconds: 120
 # true = 每次启动自动录制干净 80fps AVI 到 recordings/；false = 仅预览
 record_enable: false
@@ -35,6 +41,14 @@ osd_enable: false
 detect_enable: true
 detect_stride: 1
 crop_width: 1088
+# 未锁定时的全图粗扫步长（4=稳跑80fps 约3ms；2=更易捕获极远1~2px小点 但空帧约12ms）
+full_frame_stride: 4
+# YUV 绿色圆灯检测阈值（可在现场按光照微调）
+yuv_y_min: 45
+yuv_u_max: 115
+yuv_v_max: 112
+yuv_chroma_excess_min: 28
+white_core_fusion: true
 # 预留异步 TPU YOLO 门控开关（当前为 false，走传统绿圆检测 + 2D 卡尔曼）
 yolo_gate_enable: false
 
@@ -48,9 +62,11 @@ cam_cy: 382.8
 rl_enable: true
 rl_model: best_hier_v3.rlp
 
-# ---- 双向 UART v2（/dev/ttyS1 <-> STM32）----
-# 联调电控时改为 true；仅看画质/录数据集时可保持 false
-uart_enable: false
+# ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32）与黑匣子落盘 ----
+uart_enable: true
 uart_device: /dev/ttyS1
+# 推荐 460800（与电控一致即可，支持 115200 / 230400 / 460800 / 921600）
 uart_baud: 115200
 uart_rate_hz: 50
+# true = 自动把 100Hz STM32 遥测 + 50Hz 视觉/RL 指令落盘到 flight_logs/ 供仿真反演
+flight_log_enable: true

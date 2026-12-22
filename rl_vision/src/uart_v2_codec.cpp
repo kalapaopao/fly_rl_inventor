@@ -58,9 +58,23 @@ std::vector<uint8_t> build_frame(uint8_t cmd, uint8_t seq, const uint8_t* payloa
     return frame;
 }
 
+inline void put_u32_le(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+inline uint32_t get_u32_le(const uint8_t* src) {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
 bool is_valid_len_for_cmd(uint8_t len, uint8_t cmd) {
     return (len == kLenTarget && cmd == kCmdTarget) ||
-           (len == kLenMcu && cmd == kCmdMcu) ||
+           ((len == kLenMcu || len == kLenMcuV21) && cmd == kCmdMcu) ||
            (len == kLenServo && cmd == kCmdServo) ||
            (len == kLenServoAck && cmd == kCmdServoAck);
 }
@@ -113,29 +127,79 @@ std::vector<uint8_t> encode_servo_ack(uint8_t seq,
 }
 
 std::vector<uint8_t> encode_mcu(uint8_t seq, const McuStatePayload& mcu) {
+    if (mcu.is_v21) {
+        uint8_t p[kLenMcuV21] = {};
+        put_u32_le(p + 0, mcu.mcu_us);
+        p[4] = mcu.state;
+        p[5] = mcu.flags;
+        put_u16_le(p + 6, mcu.vbat_mv);
+        put_i16_le(p + 8, to_centideg(mcu.roll_deg, 327.0f));
+        put_i16_le(p + 10, to_centideg(mcu.pitch_deg, 327.0f));
+        put_i16_le(p + 12, to_centideg(mcu.yaw_deg, 327.0f));
+        put_f32_le(p + 14, mcu.gx_rad_s);
+        put_f32_le(p + 18, mcu.gy_rad_s);
+        put_f32_le(p + 22, mcu.gz_rad_s);
+        put_f32_le(p + 26, mcu.ax_m_s2);
+        put_f32_le(p + 30, mcu.ay_m_s2);
+        put_f32_le(p + 34, mcu.az_m_s2);
+        for (int i = 0; i < 4; ++i) put_i16_le(p + 38 + i * 2, to_centideg(mcu.fin_out_deg[i], 180.0f));
+        p[46] = mcu.last_rx_seq;
+        put_u32_le(p + 47, mcu.last_rx_age_us);
+        return build_frame(kCmdMcu, seq, p, kLenMcuV21);
+    }
+    constexpr float kRadToDeg = 57.2957795130823208768f;
     uint8_t p[kLenMcu] = {};
     p[0] = mcu.state;
     p[1] = mcu.flags;
     put_f32_le(p + 2, mcu.roll_deg);
     put_f32_le(p + 6, mcu.pitch_deg);
     put_f32_le(p + 10, mcu.yaw_deg);
-    put_f32_le(p + 14, mcu.gx_dps);
-    put_f32_le(p + 18, mcu.gy_dps);
-    put_f32_le(p + 22, mcu.gz_dps);
+    put_f32_le(p + 14, mcu.gx_rad_s * kRadToDeg);
+    put_f32_le(p + 18, mcu.gy_rad_s * kRadToDeg);
+    put_f32_le(p + 22, mcu.gz_rad_s * kRadToDeg);
     return build_frame(kCmdMcu, seq, p, kLenMcu);
 }
 
 bool decode_mcu(const uint8_t* payload, size_t len, McuStatePayload& out) {
-    if (payload == nullptr || len != kLenMcu) return false;
-    out.state = payload[0];
-    out.flags = payload[1];
-    out.roll_deg = get_f32_le(payload + 2);
-    out.pitch_deg = get_f32_le(payload + 6);
-    out.yaw_deg = get_f32_le(payload + 10);
-    out.gx_dps = get_f32_le(payload + 14);
-    out.gy_dps = get_f32_le(payload + 18);
-    out.gz_dps = get_f32_le(payload + 22);
-    return true;
+    if (payload == nullptr) return false;
+    if (len == kLenMcuV21) {
+        out = McuStatePayload{};
+        out.is_v21 = true;
+        out.mcu_us = get_u32_le(payload + 0);
+        out.state = payload[4];
+        out.flags = payload[5];
+        out.vbat_mv = get_u16_le(payload + 6);
+        out.roll_deg = static_cast<float>(get_i16_le(payload + 8)) / kDegScale;
+        out.pitch_deg = static_cast<float>(get_i16_le(payload + 10)) / kDegScale;
+        out.yaw_deg = static_cast<float>(get_i16_le(payload + 12)) / kDegScale;
+        out.gx_rad_s = get_f32_le(payload + 14);
+        out.gy_rad_s = get_f32_le(payload + 18);
+        out.gz_rad_s = get_f32_le(payload + 22);
+        out.ax_m_s2 = get_f32_le(payload + 26);
+        out.ay_m_s2 = get_f32_le(payload + 30);
+        out.az_m_s2 = get_f32_le(payload + 34);
+        for (int i = 0; i < 4; ++i) {
+            out.fin_out_deg[i] = static_cast<float>(get_i16_le(payload + 38 + i * 2)) / kDegScale;
+        }
+        out.last_rx_seq = payload[46];
+        out.last_rx_age_us = get_u32_le(payload + 47);
+        return true;
+    }
+    if (len == kLenMcu) {
+        constexpr float kDegToRad = 0.01745329251994329577f;
+        out = McuStatePayload{};
+        out.is_v21 = false;
+        out.state = payload[0];
+        out.flags = payload[1];
+        out.roll_deg = get_f32_le(payload + 2);
+        out.pitch_deg = get_f32_le(payload + 6);
+        out.yaw_deg = get_f32_le(payload + 10);
+        out.gx_rad_s = get_f32_le(payload + 14) * kDegToRad;
+        out.gy_rad_s = get_f32_le(payload + 18) * kDegToRad;
+        out.gz_rad_s = get_f32_le(payload + 22) * kDegToRad;
+        return true;
+    }
+    return false;
 }
 
 bool decode_servo(const uint8_t* payload, size_t len, ServoCmdPayload& out) {

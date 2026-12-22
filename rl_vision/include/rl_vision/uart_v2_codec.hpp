@@ -21,8 +21,9 @@ constexpr size_t kOverhead = 7;
 constexpr uint8_t kCmdTarget = 0x01;   // Nano -> STM32: vision target (LEN=0x15, total 28B)
 constexpr uint8_t kLenTarget = 0x15;
 
-constexpr uint8_t kCmdMcu = 0x02;      // STM32 -> Nano: attitude/IMU state (LEN=0x1A, total 33B)
-constexpr uint8_t kLenMcu = 0x1A;
+constexpr uint8_t kCmdMcu = 0x02;      // STM32 -> Nano: attitude/IMU state
+constexpr uint8_t kLenMcu = 0x1A;      // Legacy v2.0 (26B payload, total 33B)
+constexpr uint8_t kLenMcuV21 = 0x33;   // v2.1 full telemetry (51B payload, total 58B)
 
 constexpr uint8_t kCmdServo = 0x03;    // Nano -> STM32: 4-fin deflection cmd (LEN=0x0A, total 17B)
 constexpr uint8_t kLenServo = 0x0A;
@@ -31,14 +32,23 @@ constexpr uint8_t kCmdServoAck = 0x04; // STM32 -> Nano: servo ack (LEN=0x11, to
 constexpr uint8_t kLenServoAck = 0x11;
 
 struct McuStatePayload {
+    bool is_v21 = false;
+    uint32_t mcu_us = 0;
     uint8_t state = 0;
     uint8_t flags = 0;
+    uint16_t vbat_mv = 0;
     float roll_deg = 0.0f;
     float pitch_deg = 0.0f;
     float yaw_deg = 0.0f;
-    float gx_dps = 0.0f;
-    float gy_dps = 0.0f;
-    float gz_dps = 0.0f;
+    float gx_rad_s = 0.0f; // v2.1: rad/s directly; v2.0: converted from dps
+    float gy_rad_s = 0.0f;
+    float gz_rad_s = 0.0f;
+    float ax_m_s2 = 0.0f;  // v2.1: real ICM-42688 proper acceleration (m/s^2)
+    float ay_m_s2 = 0.0f;
+    float az_m_s2 = 0.0f;
+    std::array<float, 4> fin_out_deg = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t last_rx_seq = 0;
+    uint32_t last_rx_age_us = 0xFFFFFFFFu;
 };
 
 struct ServoCmdPayload {

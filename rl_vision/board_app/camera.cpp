@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -106,6 +107,8 @@ bool g_osd_on = false;
 bool g_detect_on = true;
 bool g_rl_on = true;
 bool g_yolo_gate_on = false;
+bool g_tnr_on = false;
+unsigned g_web_fps = 30;
 unsigned g_detect_stride = 1;
 unsigned g_crop_width = 1088;
 std::string recording_dir;
@@ -169,7 +172,8 @@ void http_client(int fd) {
         network_bytes += jpg.size();
         if (snapshot) break;
         if (!sendall(fd, "\r\n", 2)) break;
-        usleep(50000); // ~20fps network preview; hardware VENC + AVI runs independently at full 80fps
+        const unsigned sleep_us = (g_web_fps > 0) ? (1000000u / g_web_fps) : 33333u;
+        usleep(sleep_us); // Configurable web preview FPS; hardware VENC + AVI runs independently at full 80fps
     }
     close(fd);
 }
@@ -262,13 +266,23 @@ int main(int argc, char** argv) {
     }
 
     // Parse environment variables populated by start.sh from config.yaml
+    unsigned full_frame_stride = 4, yuv_y_min = 45, yuv_u_max = 115, yuv_v_max = 112, yuv_chroma_excess_min = 28;
+    bool white_core_fusion = true;
     if (!env_flag("DISPLAY_ENABLE", true, g_display_on) ||
         !env_flag("OSD_ENABLE", false, g_osd_on) ||
         !env_flag("DETECT_ENABLE", true, g_detect_on) ||
         !env_flag("RL_ENABLE", true, g_rl_on) ||
         !env_flag("YOLO_GATE_ENABLE", false, g_yolo_gate_on) ||
+        !env_flag("TNR_ENABLE", false, g_tnr_on) ||
+        !env_flag("WHITE_CORE_FUSION", true, white_core_fusion) ||
+        !env_u32("WEB_FPS", 30, 5, 60, g_web_fps) ||
         !env_u32("DETECT_STRIDE", 1, 1, 10, g_detect_stride) ||
-        !env_u32("CROP_WIDTH", 1088, 64, 1280, g_crop_width)) {
+        !env_u32("CROP_WIDTH", 1088, 64, 1280, g_crop_width) ||
+        !env_u32("FULL_FRAME_STRIDE", 4, 1, 8, full_frame_stride) ||
+        !env_u32("YUV_Y_MIN", 45, 0, 255, yuv_y_min) ||
+        !env_u32("YUV_U_MAX", 115, 0, 255, yuv_u_max) ||
+        !env_u32("YUV_V_MAX", 112, 0, 255, yuv_v_max) ||
+        !env_u32("YUV_CHROMA_EXCESS_MIN", 28, 0, 255, yuv_chroma_excess_min)) {
         fprintf(stderr, "Invalid RL/Vision env parameter\n");
         return 2;
     }
@@ -282,11 +296,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    bool uart_enable = false;
+    bool uart_enable = true;
+    bool flight_log_enable = true;
     unsigned uart_baud = 115200, uart_rate_hz = 50;
     const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
     const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
-    if (!env_flag("UART_ENABLE", false, uart_enable) ||
+    const char* flight_log_root = getenv("FLIGHT_LOG_ROOT") ? getenv("FLIGHT_LOG_ROOT") : "/root/rl_vision_deploy/flight_logs";
+    if (!env_flag("UART_ENABLE", true, uart_enable) ||
+        !env_flag("FLIGHT_LOG_ENABLE", true, flight_log_enable) ||
         !env_u32("UART_BAUD", 115200, 9600, 4000000, uart_baud) ||
         !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
         fprintf(stderr, "Invalid UART env parameter\n");
@@ -302,7 +319,7 @@ int main(int argc, char** argv) {
         !env_u32("RECORD80_BLC_GR", 256, 0, 4095, blc_gr) ||
         !env_u32("RECORD80_BLC_GB", 256, 0, 4095, blc_gb) ||
         !env_u32("RECORD80_BLC_B", 256, 0, 4095, blc_b) ||
-        !env_u32("RECORD80_JPEG_QUALITY", 85, 75, 90, quality) ||
+        !env_u32("RECORD80_JPEG_QUALITY", 90, 75, 95, quality) ||
         !env_u32("RECORD80_AUTO_EXP_MAX_US", 0, 0, 10000, auto_exp) ||
         !env_u32("RECORD80_AUTO_AGAIN_MAX", 0, 0, 16384, auto_again) ||
         !env_u32("RECORD80_AUTO_DGAIN_MAX", 0, 0, 4096, auto_dgain) ||
@@ -341,7 +358,12 @@ int main(int argc, char** argv) {
     vcfg.camera.cx = cam_cx;
     vcfg.camera.cy = cam_cy;
     vcfg.camera.crop_width = static_cast<int>(g_crop_width);
-    vcfg.detector.full_frame_stride = 4; // Coarse 4x full-frame scan (~3ms) + automatic stride=1 refine -> full 80fps!
+    vcfg.detector.full_frame_stride = static_cast<int>(full_frame_stride);
+    vcfg.detector.yuv_y_min = static_cast<int>(yuv_y_min);
+    vcfg.detector.yuv_u_max = static_cast<int>(yuv_u_max);
+    vcfg.detector.yuv_v_max = static_cast<int>(yuv_v_max);
+    vcfg.detector.yuv_chroma_excess_min = static_cast<int>(yuv_chroma_excess_min);
+    vcfg.detector.enable_white_core_fusion = white_core_fusion;
     vcfg.yolo_gate.enabled = g_yolo_gate_on;
     if (policy.is_loaded()) {
         vcfg.invert_180 = policy.meta().invert_180;
@@ -351,7 +373,7 @@ int main(int argc, char** argv) {
     }
     rl_vision::RlVisionFrontend vision(vcfg);
 
-    // 3. Open UART v2 serial port if enabled
+    // 3. Open UART v2.1 serial port & optional blackbox CSV logs
     rl_vision::UartV2Serial uart;
     if (uart_enable) {
         if (!uart.open_port(uart_dev, static_cast<int>(uart_baud))) {
@@ -359,6 +381,28 @@ int main(int argc, char** argv) {
             return 3;
         }
         printf("UART_V2_READY dev=%s baud=%u rate=%uHz\n", uart_dev, uart_baud, uart_rate_hz);
+    }
+
+    FILE* mcu_csv = nullptr;
+    FILE* vis_csv = nullptr;
+    if (flight_log_enable) {
+        mkdir(flight_log_root, 0755);
+        char ts_buf[32] = {};
+        const time_t now_t = time(nullptr);
+        struct tm tmv {};
+        localtime_r(&now_t, &tmv);
+        strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
+        const std::string log_dir = std::string(flight_log_root) + "/flight_" + ts_buf + "_" + std::to_string(static_cast<long>(getpid()));
+        mkdir(log_dir.c_str(), 0755);
+        mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
+        vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
+        if (mcu_csv) {
+            fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
+        }
+        if (vis_csv) {
+            fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
+        }
+        printf("FLIGHT_LOG_READY dir=%s\n", log_dir.c_str());
     }
 
     // 4. Bind HTTP preview socket (port 8081) BEFORE VI/VENC init (exact greenTarget order)
@@ -439,7 +483,7 @@ int main(int argc, char** argv) {
     unsigned long det_calls = 0, det_hits = 0, rl_steps = 0;
     double vis_ms_sum = 0.0, rl_ms_sum = 0.0;
     uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
-    double start = now_s(), first = 0.0, last = 0.0, report = start, next_rl_t = start;
+    double start = now_s(), report = start, next_rl_t = start;
     unsigned long last_encoded = 0, last_frame_count = 0;
     bool diag_applied = false, tuning_failed = false;
     uint8_t uart_seq = 0;
@@ -486,12 +530,19 @@ int main(int argc, char** argv) {
                     CVI_ISP_SetBlackLevelAttr(0, &blc);
                 }
             }
+            if (!g_tnr_on) {
+                ISP_TNR_ATTR_S tnr{};
+                if (CVI_ISP_GetTNRAttr(0, &tnr) == 0) {
+                    tnr.Enable = CVI_FALSE;
+                    printf("ISP_TNR_DISABLED rc=0x%x\n", CVI_ISP_SetTNRAttr(0, &tnr));
+                }
+            }
         }
 
         if (t - start < 4.0) { CVI_VI_ReleaseChnFrame(0, 0, &frame); continue; }
-        if (!count) { first = t; firstpts = frame.stVFrame.u64PTS; last_win_pts = firstpts; report = t; next_rl_t = t; }
+        if (!count) { firstpts = frame.stVFrame.u64PTS; last_win_pts = firstpts; report = t; next_rl_t = t; }
         else if (frame.stVFrame.u64PTS <= lastpts) ++dups;
-        last = t; lastpts = frame.stVFrame.u64PTS; ++count;
+        lastpts = frame.stVFrame.u64PTS; ++count;
 
         const unsigned W = frame.stVFrame.u32Width, H = frame.stVFrame.u32Height;
         const bool do_detect = g_detect_on && ((frame_idx++ % g_detect_stride) == 0);
@@ -551,17 +602,18 @@ int main(int argc, char** argv) {
             CVI_VI_ReleaseChnFrame(0, 0, &frame);
         }
 
-        // Poll STM32 UART RX
-        if (uart.is_open()) uart.poll_rx();
+        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame to mcu_telemetry.csv)
+        const uint64_t t_us = static_cast<uint64_t>(t * 1e6);
+        if (uart.is_open()) uart.poll_rx(mcu_csv, t_us);
 
-        // 50Hz RL Policy inference + UART v2 TX
+        // 50Hz RL Policy inference + UART v2 TX + vision_rl.csv logging
         if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
             while (next_rl_t <= t) next_rl_t += rl_dt;
             rl_vision::ImuSample imu{};
             bool on_rail = false;
             if (uart.has_mcu()) {
                 imu = rl_vision::mcu_payload_to_imu(uart.last_mcu());
-                on_rail = (uart.last_mcu().state == 0);
+                on_rail = (uart.last_mcu().state == 0) || ((uart.last_mcu().flags & 0x01) != 0);
             } else {
                 imu.g_body[2] = -1.0f;
             }
@@ -569,6 +621,16 @@ int main(int argc, char** argv) {
             last_rout = policy.step(vision, imu, on_rail, static_cast<float>(rl_dt), t);
             rl_ms_sum += (now_s() - tr0) * 1000.0;
             ++rl_steps;
+
+            if (vis_csv) {
+                fprintf(vis_csv, "%llu,%lu,%d,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
+                        static_cast<unsigned long long>(t_us), count,
+                        last_vout.detection.detected ? 1 : 0,
+                        last_vout.detection.u_px, last_vout.detection.v_px, last_vout.detection.radius_px,
+                        last_vout.rl_obs.dx, last_vout.rl_obs.dy, last_vout.rl_obs.vdx, last_vout.rl_obs.vdy,
+                        last_rout.outer_cmd_norm[0], last_rout.outer_cmd_norm[1],
+                        last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3]);
+            }
 
             if (uart.is_open()) {
                 uart.send_frame(rl_vision::uart_v2::encode_servo(uart_seq++, static_cast<uint16_t>(rl_dt * 1000.0), last_rout.fin_deg, policy.meta().servo_limit_deg));
@@ -598,6 +660,8 @@ int main(int argc, char** argv) {
 
     if (encoder_thread.joinable()) encoder_thread.join();
     uart.close_port();
+    if (mcu_csv) fclose(mcu_csv);
+    if (vis_csv) fclose(vis_csv);
     if (recording_enabled && !avi.finish()) recording_failed = 1;
     { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); has_pending = false; } }
     if (server_thread.joinable()) server_thread.join();

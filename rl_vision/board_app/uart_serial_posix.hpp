@@ -17,13 +17,13 @@
 
 namespace rl_vision {
 
-/// Convert STM32 CMD 0x02 attitude/gyro payload into body-frame ImuSample for RL inference.
+/// Convert STM32 CMD 0x02 (v2.1 or v2.0) payload into body-frame ImuSample for RL inference.
 inline ImuSample mcu_payload_to_imu(const uart_v2::McuStatePayload& mcu) {
     constexpr float kDegToRad = 0.01745329251994329577f;
     ImuSample imu{};
-    imu.gyro_rad_s[0] = mcu.gx_dps * kDegToRad;
-    imu.gyro_rad_s[1] = mcu.gy_dps * kDegToRad;
-    imu.gyro_rad_s[2] = mcu.gz_dps * kDegToRad;
+    imu.gyro_rad_s[0] = mcu.gx_rad_s;
+    imu.gyro_rad_s[1] = mcu.gy_rad_s;
+    imu.gyro_rad_s[2] = mcu.gz_rad_s;
 
     // Unit gravity vector in body frame from roll/pitch
     const float r = mcu.roll_deg * kDegToRad;
@@ -34,10 +34,11 @@ inline ImuSample mcu_payload_to_imu(const uart_v2::McuStatePayload& mcu) {
     imu.g_body[1] = -cp * sr;
     imu.g_body[2] = -cp * cr;
 
-    // Proper acceleration is not yet in legacy CMD 0x02; default to free-flight ~0 lateral, mild drag
-    imu.accel_m_s2[0] = 0.0f;
-    imu.accel_m_s2[1] = 0.0f;
-    imu.accel_m_s2[2] = 0.0f;
+    // Real ICM-42688-P proper acceleration (m/s^2) from v2.1 (clipped +-16g)
+    auto clip16g = [](float v) { return (v < -156.9064f) ? -156.9064f : ((v > 156.9064f) ? 156.9064f : v); };
+    imu.accel_m_s2[0] = clip16g(mcu.ax_m_s2);
+    imu.accel_m_s2[1] = clip16g(mcu.ay_m_s2);
+    imu.accel_m_s2[2] = clip16g(mcu.az_m_s2);
     return imu;
 }
 
@@ -98,8 +99,10 @@ public:
     bool is_open() const { return fd_ >= 0; }
 
     /// Drain all currently buffered RX bytes and update latest STM32 CMD 0x02 / 0x04 states.
-    int poll_rx() {
+    /// If `mcu_csv` is non-null, logs every received 100Hz CMD 0x02 frame for Sim2Real replay.
+    int poll_rx(FILE* mcu_csv = nullptr, uint64_t nano_rx_us = 0) {
 #if !defined(__linux__)
+        (void)mcu_csv; (void)nano_rx_us;
         return 0;
 #else
         if (fd_ < 0) return 0;
@@ -115,6 +118,21 @@ public:
                     if (uart_v2::decode_mcu(f.payload.data(), f.payload.size(), last_mcu_)) {
                         has_mcu_ = true;
                         ++rx_mcu_frames_;
+                        if (mcu_csv) {
+                            std::fprintf(mcu_csv,
+                                "%llu,%u,%u,%u,%u,%u,%.2f,%.2f,%.2f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%u,%u\n",
+                                static_cast<unsigned long long>(nano_rx_us),
+                                last_mcu_.mcu_us, static_cast<unsigned>(f.seq),
+                                static_cast<unsigned>(last_mcu_.state), static_cast<unsigned>(last_mcu_.flags),
+                                static_cast<unsigned>(last_mcu_.vbat_mv),
+                                last_mcu_.roll_deg, last_mcu_.pitch_deg, last_mcu_.yaw_deg,
+                                last_mcu_.gx_rad_s, last_mcu_.gy_rad_s, last_mcu_.gz_rad_s,
+                                last_mcu_.ax_m_s2, last_mcu_.ay_m_s2, last_mcu_.az_m_s2,
+                                last_mcu_.fin_out_deg[0], last_mcu_.fin_out_deg[1],
+                                last_mcu_.fin_out_deg[2], last_mcu_.fin_out_deg[3],
+                                static_cast<unsigned>(last_mcu_.last_rx_seq),
+                                last_mcu_.last_rx_age_us);
+                        }
                     }
                 } else if (f.cmd == uart_v2::kCmdServoAck) {
                     if (uart_v2::decode_servo_ack(f.payload.data(), f.payload.size(), last_ack_)) {

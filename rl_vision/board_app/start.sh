@@ -31,7 +31,9 @@ BLC_R=256
 BLC_GR=256
 BLC_GB=256
 BLC_B=256
-JPEG_QUALITY=85
+TNR_ENABLE=false
+JPEG_QUALITY=90
+WEB_FPS=30
 RUN_SECONDS=120
 RECORD_ENABLE=false
 RECORDING=0
@@ -41,6 +43,12 @@ OSD_ENABLE=false
 DETECT_ENABLE=true
 DETECT_STRIDE=1
 CROP_WIDTH=1088
+FULL_FRAME_STRIDE=4
+YUV_Y_MIN=45
+YUV_U_MAX=115
+YUV_V_MAX=112
+YUV_CHROMA_EXCESS_MIN=28
+WHITE_CORE_FUSION=true
 YOLO_GATE_ENABLE=false
 CAM_FX=1023.2
 CAM_FY=1022.2
@@ -48,10 +56,11 @@ CAM_CX=643.8
 CAM_CY=382.8
 RL_ENABLE=true
 RL_MODEL=best_hier_v3.rlp
-UART_ENABLE=false
+UART_ENABLE=true
 UART_DEVICE=/dev/ttyS1
 UART_BAUD=115200
 UART_RATE_HZ=50
+FLIGHT_LOG_ENABLE=true
 
 [ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
 while IFS= read -r line || [ -n "$line" ]; do
@@ -76,7 +85,9 @@ while IFS= read -r line || [ -n "$line" ]; do
         black_level_gr) BLC_GR=$value;;
         black_level_gb) BLC_GB=$value;;
         black_level_b) BLC_B=$value;;
+        tnr_enable) TNR_ENABLE=$value;;
         jpeg_quality) JPEG_QUALITY=$value;;
+        web_fps) WEB_FPS=$value;;
         run_seconds) RUN_SECONDS=$value;;
         record_enable) RECORD_ENABLE=$value;;
         web_ip) WEB_BIND=$value;;
@@ -85,6 +96,12 @@ while IFS= read -r line || [ -n "$line" ]; do
         detect_enable) DETECT_ENABLE=$value;;
         detect_stride) DETECT_STRIDE=$value;;
         crop_width) CROP_WIDTH=$value;;
+        full_frame_stride) FULL_FRAME_STRIDE=$value;;
+        yuv_y_min) YUV_Y_MIN=$value;;
+        yuv_u_max) YUV_U_MAX=$value;;
+        yuv_v_max) YUV_V_MAX=$value;;
+        yuv_chroma_excess_min) YUV_CHROMA_EXCESS_MIN=$value;;
+        white_core_fusion) WHITE_CORE_FUSION=$value;;
         yolo_gate_enable) YOLO_GATE_ENABLE=$value;;
         cam_fx) CAM_FX=$value;;
         cam_fy) CAM_FY=$value;;
@@ -96,14 +113,17 @@ while IFS= read -r line || [ -n "$line" ]; do
         uart_device) UART_DEVICE=$value;;
         uart_baud) UART_BAUD=$value;;
         uart_rate_hz) UART_RATE_HZ=$value;;
+        flight_log_enable) FLIGHT_LOG_ENABLE=$value;;
         *) config_error "unknown key $key";;
     esac
 done < "$CONFIG"
 
 validate_integer manual_exposure_us "$MANUAL_EXP_US" 100 10000
-validate_integer jpeg_quality "$JPEG_QUALITY" 75 90
+validate_integer jpeg_quality "$JPEG_QUALITY" 75 95
+validate_integer web_fps "$WEB_FPS" 5 60
 validate_integer detect_stride "$DETECT_STRIDE" 1 10
 validate_integer crop_width "$CROP_WIDTH" 64 1280
+validate_integer full_frame_stride "$FULL_FRAME_STRIDE" 1 8
 validate_float cam_fx "$CAM_FX"
 validate_float cam_fy "$CAM_FY"
 validate_float cam_cx "$CAM_CX"
@@ -141,12 +161,20 @@ export RECORD80_BLC_R="$BLC_R"
 export RECORD80_BLC_GR="$BLC_GR"
 export RECORD80_BLC_GB="$BLC_GB"
 export RECORD80_BLC_B="$BLC_B"
+export TNR_ENABLE="$TNR_ENABLE"
 export RECORD80_JPEG_QUALITY="$JPEG_QUALITY"
+export WEB_FPS="$WEB_FPS"
 export DISPLAY_ENABLE="$DISPLAY_ENABLE"
 export OSD_ENABLE="$OSD_ENABLE"
 export DETECT_ENABLE="$DETECT_ENABLE"
 export DETECT_STRIDE="$DETECT_STRIDE"
 export CROP_WIDTH="$CROP_WIDTH"
+export FULL_FRAME_STRIDE="$FULL_FRAME_STRIDE"
+export YUV_Y_MIN="$YUV_Y_MIN"
+export YUV_U_MAX="$YUV_U_MAX"
+export YUV_V_MAX="$YUV_V_MAX"
+export YUV_CHROMA_EXCESS_MIN="$YUV_CHROMA_EXCESS_MIN"
+export WHITE_CORE_FUSION="$WHITE_CORE_FUSION"
 export YOLO_GATE_ENABLE="$YOLO_GATE_ENABLE"
 export CAM_FX="$CAM_FX"
 export CAM_FY="$CAM_FY"
@@ -158,6 +186,8 @@ export UART_ENABLE="$UART_ENABLE"
 export UART_DEVICE="$UART_DEVICE"
 export UART_BAUD="$UART_BAUD"
 export UART_RATE_HZ="$UART_RATE_HZ"
+export FLIGHT_LOG_ENABLE="$FLIGHT_LOG_ENABLE"
+export FLIGHT_LOG_ROOT="$ROOT/flight_logs"
 
 REG=0x030028c4
 ORIG=0x00200001
