@@ -67,7 +67,7 @@ static uint16_t crc16_ccitt_false(const uint8_t *data, size_t len) {
 typedef struct {
     uint32_t mcu_us;          // [0..3]   STM32 单调微秒时间戳 (us)
     uint8_t  state;           // [4]      0=ON_RAIL(待发/滑轨) 1=FLIGHT(自由飞行) 2=IMPACT(落地/撞板) 3=FAILSAFE
-    uint8_t  flags;           // [5]      bit0:on_rail  bit1:imu_ok  bit2:servo_armed  bit3:impact  bit4:nano_rx_ok
+    uint8_t  flags;           // [5]      bit0:on_rail  bit1:imu_ok  bit2:servo_armed  bit3:impact  bit4:nano_rx_ok  bit5:trigger(上升沿触发)
     uint16_t vbat_mv;         // [6..7]   电池电压 (mV), 如 7850 = 7.85V
     int16_t  roll_cdeg;       // [8..9]   横滚角 (0.01 deg)
     int16_t  pitch_cdeg;      // [10..11] 俯仰角 (0.01 deg)
@@ -129,3 +129,12 @@ typedef struct {
 2. **通信超时看门狗**：连续 **`> 100 ms`** 未收到有效 `CMD 0x03`，置 `flags bit4 = 0`，舵机回中 `0°`（或切电控备用增稳）。
 3. **撞击冻结**：检测到触地/撞板（`state == 2`），舵机回中 `0°`，但继续发送 `CMD 0x02` 至少 1 秒供 Nano 完整落盘。
 4. **舵角硬限幅**：STM32 端对 `fin_cmd_cdeg[0..3]` 二次限幅至机械安全行程内，并将限幅后的实际输出填回 `fin_out_cdeg[0..3]`。
+
+---
+
+## 6. 触发录像与数据采集状态机（`flags bit5: trigger`）
+
+- **触发方式**：电控通过 `CMD 0x02` 的 **`flags bit5 (0x20)` 上升沿（`0 → 1`，建议高电平保持 ≥ 50ms 确保 Nano 收到）** 向 Nano 发触发事件：
+  1. **第 1 次触发（发射/开始采集）**：Nano 立即创建新目录 `flight_logs/flight_<时间戳>/`，同时开始录制 80fps `gc4653_*.avi` 视频 + 落盘 `mcu_telemetry.csv` 与 `vision_rl.csv`。
+  2. **第 2 次触发（落地/停止采集）**：Nano 立即停止录像（完整写回 AVI 索引头防止损坏）并关闭 CSV 落盘。
+  3. **防误触冷却锁**：第 2 次触发停止后进入冷却期（`config.yaml` 中 `trigger_cooldown_s` 可配），冷却期内忽略一切新的触发信号，冷却结束后恢复待机等待下一轮触发。

@@ -70,3 +70,8 @@ uart_baud: 115200
 uart_rate_hz: 50
 # true = 自动把 100Hz STM32 遥测 + 50Hz 视觉/RL 指令落盘到 flight_logs/ 供仿真反演
 flight_log_enable: true
+# true = 启用电控触发模式（CMD 0x02 flags bit5 第1次上升沿开始录像+采数据，第2次停止并进入冷却期）
+# false = 手动模式（由 record_enable / --recording 直接控制）
+trigger_mode: true
+# 第 2 次触发停止后，多少秒内禁止再次触发（默认 5 秒；若需要 5 分钟请改为 300）
+trigger_cooldown_s: 5

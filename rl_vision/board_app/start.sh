@@ -61,6 +61,8 @@ UART_DEVICE=/dev/ttyS1
 UART_BAUD=115200
 UART_RATE_HZ=50
 FLIGHT_LOG_ENABLE=true
+TRIGGER_MODE=true
+TRIGGER_COOLDOWN_S=5
 
 [ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
 while IFS= read -r line || [ -n "$line" ]; do
@@ -114,6 +116,8 @@ while IFS= read -r line || [ -n "$line" ]; do
         uart_baud) UART_BAUD=$value;;
         uart_rate_hz) UART_RATE_HZ=$value;;
         flight_log_enable) FLIGHT_LOG_ENABLE=$value;;
+        trigger_mode) TRIGGER_MODE=$value;;
+        trigger_cooldown_s) TRIGGER_COOLDOWN_S=$value;;
         *) config_error "unknown key $key";;
     esac
 done < "$CONFIG"
@@ -188,6 +192,8 @@ export UART_BAUD="$UART_BAUD"
 export UART_RATE_HZ="$UART_RATE_HZ"
 export FLIGHT_LOG_ENABLE="$FLIGHT_LOG_ENABLE"
 export FLIGHT_LOG_ROOT="$ROOT/flight_logs"
+export TRIGGER_MODE="$TRIGGER_MODE"
+export TRIGGER_COOLDOWN_S="$TRIGGER_COOLDOWN_S"
 
 REG=0x030028c4
 ORIG=0x00200001

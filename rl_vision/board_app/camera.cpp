@@ -113,6 +113,8 @@ unsigned g_detect_stride = 1;
 unsigned g_crop_width = 1088;
 std::string recording_dir;
 std::atomic<int> recording_failed(0);
+std::mutex avi_mutex;
+std::atomic<bool> avi_active(false);
 AviMjpegWriter avi;
 
 void stop_sig(int) { running = 0; }
@@ -235,9 +237,13 @@ void encoder_worker() {
                 if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) {
                     e = -1;
                 } else {
-                    if (recording_enabled && !avi.write(recording_dir, jpg.data(), jpg.size(), frame.stVFrame.u64PTS)) {
-                        recording_failed = 1;
-                        running = 0;
+                    if (avi_active.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> lk(avi_mutex);
+                        if (avi_active.load(std::memory_order_relaxed) &&
+                            !avi.write(recording_dir, jpg.data(), jpg.size(), frame.stVFrame.u64PTS)) {
+                            recording_failed = 1;
+                            avi_active.store(false, std::memory_order_relaxed);
+                        }
                     }
                     { std::lock_guard<std::mutex> guard(jpeg_mutex); latest.swap(jpg); ++generation; }
                     ++encoded;
@@ -298,16 +304,25 @@ int main(int argc, char** argv) {
 
     bool uart_enable = true;
     bool flight_log_enable = true;
+    bool trigger_mode = true;
+    unsigned trigger_cooldown_s = 5;
     unsigned uart_baud = 115200, uart_rate_hz = 50;
     const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
     const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
     const char* flight_log_root = getenv("FLIGHT_LOG_ROOT") ? getenv("FLIGHT_LOG_ROOT") : "/root/rl_vision_deploy/flight_logs";
     if (!env_flag("UART_ENABLE", true, uart_enable) ||
         !env_flag("FLIGHT_LOG_ENABLE", true, flight_log_enable) ||
+        !env_flag("TRIGGER_MODE", true, trigger_mode) ||
+        !env_u32("TRIGGER_COOLDOWN_S", 5, 0, 3600, trigger_cooldown_s) ||
         !env_u32("UART_BAUD", 115200, 9600, 4000000, uart_baud) ||
         !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
         fprintf(stderr, "Invalid UART env parameter\n");
         return 2;
+    }
+    // Manual --recording CLI flag overrides trigger standby so manual dataset capture still works immediately
+    if (recording_enabled) {
+        trigger_mode = false;
+        avi_active.store(true, std::memory_order_relaxed);
     }
 
     const char* exposure_mode = getenv("RECORD80_EXPOSURE_MODE") ? getenv("RECORD80_EXPOSURE_MODE") : "manual";
@@ -385,7 +400,11 @@ int main(int argc, char** argv) {
 
     FILE* mcu_csv = nullptr;
     FILE* vis_csv = nullptr;
-    if (flight_log_enable) {
+    bool session_active = false;
+    bool prev_trig_bit = false;
+    double cooldown_until_s = -1.0;
+
+    auto start_flight_session = [&]() {
         mkdir(flight_log_root, 0755);
         char ts_buf[32] = {};
         const time_t now_t = time(nullptr);
@@ -394,15 +413,53 @@ int main(int argc, char** argv) {
         strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
         const std::string log_dir = std::string(flight_log_root) + "/flight_" + ts_buf + "_" + std::to_string(static_cast<long>(getpid()));
         mkdir(log_dir.c_str(), 0755);
+        if (flight_log_enable) {
+            mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
+            vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
+            if (mcu_csv) fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
+            if (vis_csv) fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
+        }
+        {
+            std::lock_guard<std::mutex> lk(avi_mutex);
+            avi = AviMjpegWriter{};
+            recording_dir = log_dir;
+            avi_active.store(true, std::memory_order_relaxed);
+        }
+        session_active = true;
+        printf("TRIGGER_START dir=%s\n", log_dir.c_str());
+    };
+
+    auto stop_flight_session = [&](double t_now) {
+        avi_active.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(avi_mutex);
+            avi.finish();
+            avi = AviMjpegWriter{};
+        }
+        if (mcu_csv) { fclose(mcu_csv); mcu_csv = nullptr; }
+        if (vis_csv) { fclose(vis_csv); vis_csv = nullptr; }
+        session_active = false;
+        cooldown_until_s = t_now + static_cast<double>(trigger_cooldown_s);
+        printf("TRIGGER_STOP cooldown=%us\n", trigger_cooldown_s);
+    };
+
+    if (!trigger_mode && flight_log_enable) {
+        // Non-trigger manual mode: open CSV logs immediately
+        mkdir(flight_log_root, 0755);
+        char ts_buf[32] = {};
+        const time_t now_t = time(nullptr);
+        struct tm tmv {};
+        localtime_r(&now_t, &tmv);
+        strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &tmv);
+        const std::string log_dir = std::string(flight_log_root) + "/manual_" + ts_buf + "_" + std::to_string(static_cast<long>(getpid()));
+        mkdir(log_dir.c_str(), 0755);
         mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
         vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
-        if (mcu_csv) {
-            fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
-        }
-        if (vis_csv) {
-            fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
-        }
+        if (mcu_csv) fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
+        if (vis_csv) fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
         printf("FLIGHT_LOG_READY dir=%s\n", log_dir.c_str());
+    } else if (trigger_mode) {
+        printf("TRIGGER_MODE_READY cooldown=%us (waiting for CMD 0x02 flags bit5 rising edge)\n", trigger_cooldown_s);
     }
 
     // 4. Bind HTTP preview socket (port 8081) BEFORE VI/VENC init (exact greenTarget order)
@@ -459,7 +516,7 @@ int main(int argc, char** argv) {
     attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
 
     bool created = false;
-    if (g_display_on || recording_enabled) {
+    if (g_display_on || recording_enabled || trigger_mode) {
         if (!rc) { rc = CVI_VENC_CreateChn(0, &attr); created = (rc == 0); }
         if (!rc) {
             VENC_JPEG_PARAM_S jpeg{};
@@ -602,9 +659,26 @@ int main(int argc, char** argv) {
             CVI_VI_ReleaseChnFrame(0, 0, &frame);
         }
 
-        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame to mcu_telemetry.csv)
+        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame to mcu_telemetry.csv when active)
         const uint64_t t_us = static_cast<uint64_t>(t * 1e6);
         if (uart.is_open()) uart.poll_rx(mcu_csv, t_us);
+
+        // Trigger state machine (CMD 0x02 flags bit5 = 0x20 rising edge: 1st=start, 2nd=stop+cooldown)
+        if (trigger_mode && uart.has_mcu()) {
+            const bool trig_bit = ((uart.last_mcu().flags & 0x20) != 0);
+            if (trig_bit && !prev_trig_bit) {
+                if (!session_active) {
+                    if (t >= cooldown_until_s) {
+                        start_flight_session();
+                    } else {
+                        printf("TRIGGER_IGNORED cooldown_left=%.1fs\n", cooldown_until_s - t);
+                    }
+                } else {
+                    stop_flight_session(t);
+                }
+            }
+            prev_trig_bit = trig_bit;
+        }
 
         // 50Hz RL Policy inference + UART v2 TX + vision_rl.csv logging
         if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
@@ -660,9 +734,13 @@ int main(int argc, char** argv) {
 
     if (encoder_thread.joinable()) encoder_thread.join();
     uart.close_port();
+    if (avi_active.load(std::memory_order_relaxed)) {
+        avi_active.store(false, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(avi_mutex);
+        if (!avi.finish()) recording_failed = 1;
+    }
     if (mcu_csv) fclose(mcu_csv);
     if (vis_csv) fclose(vis_csv);
-    if (recording_enabled && !avi.finish()) recording_failed = 1;
     { std::lock_guard<std::mutex> guard(input_mutex); if (has_pending) { CVI_VI_ReleaseChnFrame(0, 0, &pending); has_pending = false; } }
     if (server_thread.joinable()) server_thread.join();
     if (created) { CVI_VENC_StopRecvFrame(0); CVI_VENC_DestroyChn(0); }
