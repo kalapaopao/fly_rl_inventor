@@ -5,6 +5,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -98,8 +100,42 @@ public:
 
     bool is_open() const { return fd_ >= 0; }
 
+    struct StampedMcuFrame {
+        uint64_t nano_rx_us = 0;
+        uint8_t seq = 0;
+        uart_v2::McuStatePayload payload{};
+    };
+
+    static void write_mcu_csv_row(FILE* fp, const StampedMcuFrame& r) {
+        if (!fp) return;
+        const auto& m = r.payload;
+        std::fprintf(fp,
+            "%llu,%u,%u,%u,%u,%u,%.2f,%.2f,%.2f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%u,%u\n",
+            static_cast<unsigned long long>(r.nano_rx_us),
+            m.mcu_us, static_cast<unsigned>(r.seq),
+            static_cast<unsigned>(m.state), static_cast<unsigned>(m.flags),
+            static_cast<unsigned>(m.vbat_mv),
+            m.roll_deg, m.pitch_deg, m.yaw_deg,
+            m.gx_rad_s, m.gy_rad_s, m.gz_rad_s,
+            m.ax_m_s2, m.ay_m_s2, m.az_m_s2,
+            m.fin_out_deg[0], m.fin_out_deg[1],
+            m.fin_out_deg[2], m.fin_out_deg[3],
+            static_cast<unsigned>(m.last_rx_seq),
+            m.last_rx_age_us);
+    }
+
+    /// Dump the 2.5s pre-trigger MCU ring buffer (~250 frames) into a newly opened CSV.
+    void flush_preroll_to_csv(FILE* fp) {
+        if (!fp) return;
+        for (const auto& item : preroll_) {
+            write_mcu_csv_row(fp, item);
+        }
+        preroll_.clear();
+        std::fflush(fp);
+    }
+
     /// Drain all currently buffered RX bytes and update latest STM32 CMD 0x02 / 0x04 states.
-    /// If `mcu_csv` is non-null, logs every received 100Hz CMD 0x02 frame for Sim2Real replay.
+    /// When `mcu_csv` is null (standby before trigger), buffers the last 250 frames (2.5s @ 100Hz) in RAM!
     int poll_rx(FILE* mcu_csv = nullptr, uint64_t nano_rx_us = 0) {
 #if !defined(__linux__)
         (void)mcu_csv; (void)nano_rx_us;
@@ -118,20 +154,12 @@ public:
                     if (uart_v2::decode_mcu(f.payload.data(), f.payload.size(), last_mcu_)) {
                         has_mcu_ = true;
                         ++rx_mcu_frames_;
+                        StampedMcuFrame item{nano_rx_us, f.seq, last_mcu_};
                         if (mcu_csv) {
-                            std::fprintf(mcu_csv,
-                                "%llu,%u,%u,%u,%u,%u,%.2f,%.2f,%.2f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%u,%u\n",
-                                static_cast<unsigned long long>(nano_rx_us),
-                                last_mcu_.mcu_us, static_cast<unsigned>(f.seq),
-                                static_cast<unsigned>(last_mcu_.state), static_cast<unsigned>(last_mcu_.flags),
-                                static_cast<unsigned>(last_mcu_.vbat_mv),
-                                last_mcu_.roll_deg, last_mcu_.pitch_deg, last_mcu_.yaw_deg,
-                                last_mcu_.gx_rad_s, last_mcu_.gy_rad_s, last_mcu_.gz_rad_s,
-                                last_mcu_.ax_m_s2, last_mcu_.ay_m_s2, last_mcu_.az_m_s2,
-                                last_mcu_.fin_out_deg[0], last_mcu_.fin_out_deg[1],
-                                last_mcu_.fin_out_deg[2], last_mcu_.fin_out_deg[3],
-                                static_cast<unsigned>(last_mcu_.last_rx_seq),
-                                last_mcu_.last_rx_age_us);
+                            write_mcu_csv_row(mcu_csv, item);
+                        } else {
+                            if (preroll_.size() >= 250) preroll_.pop_front();
+                            preroll_.push_back(item);
                         }
                     }
                 } else if (f.cmd == uart_v2::kCmdServoAck) {
@@ -180,6 +208,7 @@ private:
     uint64_t tx_errors_ = 0;
     uint64_t rx_mcu_frames_ = 0;
     uint64_t rx_ack_frames_ = 0;
+    std::deque<StampedMcuFrame> preroll_;
 };
 
 } // namespace rl_vision

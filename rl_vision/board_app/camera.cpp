@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <mutex>
 #include <poll.h>
 #include <string>
@@ -403,8 +404,19 @@ int main(int argc, char** argv) {
     bool session_active = false;
     bool prev_trig_bit = false;
     double cooldown_until_s = -1.0;
+    double session_start_s = 0.0;
+    double impact_stop_at_s = -1.0;
+    std::deque<std::string> vis_preroll;
 
-    auto start_flight_session = [&]() {
+    static const char* kMcuHeader =
+        "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,"
+        "gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n";
+    static const char* kVisHeader =
+        "nano_us,frame_id,tx_seq,on_rail,vis_us,rl_us,det,locked,u_px,v_px,r_px,area_px,core_px,"
+        "dx,dy,vdx,vdy,r_norm,age_norm,t_air_norm,drag_ema,lam_dot_x,lam_dot_y,vis_r_dot,plate_dx,plate_dy,"
+        "outer_x,outer_y,act_p,act_y,act_r,act_w,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n";
+
+    auto start_flight_session = [&](double t_now) {
         mkdir(flight_log_root, 0755);
         char ts_buf[32] = {};
         const time_t now_t = time(nullptr);
@@ -416,8 +428,16 @@ int main(int argc, char** argv) {
         if (flight_log_enable) {
             mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
             vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
-            if (mcu_csv) fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
-            if (vis_csv) fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
+            if (mcu_csv) {
+                fputs(kMcuHeader, mcu_csv);
+                uart.flush_preroll_to_csv(mcu_csv);
+            }
+            if (vis_csv) {
+                fputs(kVisHeader, vis_csv);
+                for (const auto& row : vis_preroll) fputs(row.c_str(), vis_csv);
+                vis_preroll.clear();
+                fflush(vis_csv);
+            }
         }
         {
             std::lock_guard<std::mutex> lk(avi_mutex);
@@ -426,25 +446,28 @@ int main(int argc, char** argv) {
             avi_active.store(true, std::memory_order_relaxed);
         }
         session_active = true;
-        printf("TRIGGER_START dir=%s\n", log_dir.c_str());
+        session_start_s = t_now;
+        impact_stop_at_s = -1.0;
+        printf("TRIGGER_START dir=%s (flushed 2.5s pre-roll)\n", log_dir.c_str());
     };
 
-    auto stop_flight_session = [&](double t_now) {
+    auto stop_flight_session = [&](double t_now, const char* reason) {
         avi_active.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(avi_mutex);
             avi.finish();
             avi = AviMjpegWriter{};
         }
-        if (mcu_csv) { fclose(mcu_csv); mcu_csv = nullptr; }
-        if (vis_csv) { fclose(vis_csv); vis_csv = nullptr; }
+        if (mcu_csv) { fflush(mcu_csv); fsync(fileno(mcu_csv)); fclose(mcu_csv); mcu_csv = nullptr; }
+        if (vis_csv) { fflush(vis_csv); fsync(fileno(vis_csv)); fclose(vis_csv); vis_csv = nullptr; }
+        sync();
         session_active = false;
+        impact_stop_at_s = -1.0;
         cooldown_until_s = t_now + static_cast<double>(trigger_cooldown_s);
-        printf("TRIGGER_STOP cooldown=%us\n", trigger_cooldown_s);
+        printf("TRIGGER_STOP reason=%s cooldown=%us\n", reason, trigger_cooldown_s);
     };
 
     if (!trigger_mode && flight_log_enable) {
-        // Non-trigger manual mode: open CSV logs immediately
         mkdir(flight_log_root, 0755);
         char ts_buf[32] = {};
         const time_t now_t = time(nullptr);
@@ -455,11 +478,11 @@ int main(int argc, char** argv) {
         mkdir(log_dir.c_str(), 0755);
         mcu_csv = fopen((log_dir + "/mcu_telemetry.csv").c_str(), "w");
         vis_csv = fopen((log_dir + "/vision_rl.csv").c_str(), "w");
-        if (mcu_csv) fprintf(mcu_csv, "nano_rx_us,mcu_us,seq,state,flags,vbat_mv,roll_deg,pitch_deg,yaw_deg,gx,gy,gz,ax,ay,az,fin_out0,fin_out1,fin_out2,fin_out3,last_rx_seq,last_rx_age_us\n");
-        if (vis_csv) fprintf(vis_csv, "nano_us,frame_id,det,u_px,v_px,r_px,dx,dy,vdx,vdy,outer_x,outer_y,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n");
+        if (mcu_csv) fputs(kMcuHeader, mcu_csv);
+        if (vis_csv) fputs(kVisHeader, vis_csv);
         printf("FLIGHT_LOG_READY dir=%s\n", log_dir.c_str());
     } else if (trigger_mode) {
-        printf("TRIGGER_MODE_READY cooldown=%us (waiting for CMD 0x02 flags bit5 rising edge)\n", trigger_cooldown_s);
+        printf("TRIGGER_MODE_READY cooldown=%us (2.5s pre-roll + impact auto-save armed)\n", trigger_cooldown_s);
     }
 
     // 4. Bind HTTP preview socket (port 8081) BEFORE VI/VENC init (exact greenTarget order)
@@ -537,8 +560,8 @@ int main(int argc, char** argv) {
            g_rl_on ? "on" : "off", g_yolo_gate_on ? "on" : "off");
 
     unsigned long count = 0, dups = 0, timeouts = 0, frame_idx = 0;
-    unsigned long det_calls = 0, det_hits = 0, rl_steps = 0;
-    double vis_ms_sum = 0.0, rl_ms_sum = 0.0;
+    unsigned long det_calls = 0, det_hits = 0, rl_steps = 0, flush_tick = 0;
+    double vis_ms_sum = 0.0, rl_ms_sum = 0.0, last_vis_us = 0.0;
     uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
     double start = now_s(), report = start, next_rl_t = start;
     unsigned long last_encoded = 0, last_frame_count = 0;
@@ -624,7 +647,9 @@ int main(int argc, char** argv) {
 
                 const double tv0 = now_s();
                 last_vout = vision.process_frame(img, t);
-                vis_ms_sum += (now_s() - tv0) * 1000.0;
+                const double vis_dt_ms = (now_s() - tv0) * 1000.0;
+                last_vis_us = vis_dt_ms * 1000.0;
+                vis_ms_sum += vis_dt_ms;
                 ++det_calls;
                 if (last_vout.detection.detected) ++det_hits;
 
@@ -665,22 +690,37 @@ int main(int argc, char** argv) {
 
         // Trigger state machine (CMD 0x02 flags bit5 = 0x20 rising edge: 1st=start, 2nd=stop+cooldown)
         if (trigger_mode && uart.has_mcu()) {
-            const bool trig_bit = ((uart.last_mcu().flags & 0x20) != 0);
+            const auto& mcu = uart.last_mcu();
+            const bool trig_bit = ((mcu.flags & 0x20) != 0);
             if (trig_bit && !prev_trig_bit) {
                 if (!session_active) {
                     if (t >= cooldown_until_s) {
-                        start_flight_session();
+                        start_flight_session(t);
                     } else {
                         printf("TRIGGER_IGNORED cooldown_left=%.1fs\n", cooldown_until_s - t);
                     }
                 } else {
-                    stop_flight_session(t);
+                    stop_flight_session(t, "trigger2");
                 }
             }
             prev_trig_bit = trig_bit;
+
+            // Safety net 1: on IMPACT (state==2 or flags bit3), flush immediately & arm 2.0s post-impact auto-save
+            if (session_active) {
+                const bool impact = (mcu.state == 2) || ((mcu.flags & 0x08) != 0);
+                if (impact && impact_stop_at_s < 0.0) {
+                    if (mcu_csv) { fflush(mcu_csv); fsync(fileno(mcu_csv)); }
+                    if (vis_csv) { fflush(vis_csv); fsync(fileno(vis_csv)); }
+                    impact_stop_at_s = t + 2.0;
+                    printf("IMPACT_DETECTED flushed CSVs, auto-stop armed in 2.0s\n");
+                }
+                if ((impact_stop_at_s > 0.0 && t >= impact_stop_at_s) || (t - session_start_s >= 30.0)) {
+                    stop_flight_session(t, (impact_stop_at_s > 0.0 && t >= impact_stop_at_s) ? "impact_postroll" : "max_30s_safety");
+                }
+            }
         }
 
-        // 50Hz RL Policy inference + UART v2 TX + vision_rl.csv logging
+        // 50Hz RL Policy inference + UART v2 TX + full-state vision_rl.csv logging
         if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
             while (next_rl_t <= t) next_rl_t += rl_dt;
             rl_vision::ImuSample imu{};
@@ -693,22 +733,55 @@ int main(int argc, char** argv) {
             }
             const double tr0 = now_s();
             last_rout = policy.step(vision, imu, on_rail, static_cast<float>(rl_dt), t);
-            rl_ms_sum += (now_s() - tr0) * 1000.0;
+            const double rl_dt_ms = (now_s() - tr0) * 1000.0;
+            rl_ms_sum += rl_dt_ms;
             ++rl_steps;
 
-            if (vis_csv) {
-                fprintf(vis_csv, "%llu,%lu,%d,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
-                        static_cast<unsigned long long>(t_us), count,
-                        last_vout.detection.detected ? 1 : 0,
-                        last_vout.detection.u_px, last_vout.detection.v_px, last_vout.detection.radius_px,
-                        last_vout.rl_obs.dx, last_vout.rl_obs.dy, last_vout.rl_obs.vdx, last_vout.rl_obs.vdy,
-                        last_rout.outer_cmd_norm[0], last_rout.outer_cmd_norm[1],
-                        last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3]);
-            }
-
+            const uint8_t servo_seq = uart_seq;
             if (uart.is_open()) {
                 uart.send_frame(rl_vision::uart_v2::encode_servo(uart_seq++, static_cast<uint16_t>(rl_dt * 1000.0), last_rout.fin_deg, policy.meta().servo_limit_deg));
                 uart.send_frame(rl_vision::uart_v2::encode_target(uart_seq++, last_vout.uart_telemetry));
+            }
+
+            if (flight_log_enable) {
+                const auto mem = vision.current_outer_memory();
+                char row[512];
+                const int n = snprintf(row, sizeof(row),
+                    "%llu,%lu,%u,%d,%.0f,%.0f,%d,%d,%.2f,%.2f,%.2f,%d,%d,"
+                    "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+                    "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
+                    static_cast<unsigned long long>(t_us), count, static_cast<unsigned>(servo_seq), on_rail ? 1 : 0,
+                    last_vis_us, rl_dt_ms * 1000.0,
+                    last_vout.detection.detected ? 1 : 0, last_vout.track.locked ? 1 : 0,
+                    last_vout.detection.u_px, last_vout.detection.v_px, last_vout.detection.radius_px,
+                    last_vout.detection.area_px, last_vout.detection.core_px,
+                    last_vout.rl_obs.dx, last_vout.rl_obs.dy, last_vout.rl_obs.vdx, last_vout.rl_obs.vdy,
+                    last_vout.rl_obs.r_norm, last_vout.rl_obs.age_norm,
+                    mem.t_air_norm, mem.drag_decel_ema, mem.lam_dot_x, mem.lam_dot_y,
+                    mem.vis_r_dot, mem.plate_mem_dx, mem.plate_mem_dy,
+                    last_rout.outer_cmd_norm[0], last_rout.outer_cmd_norm[1],
+                    last_rout.inner_act_4dof[0], last_rout.inner_act_4dof[1],
+                    last_rout.inner_act_4dof[2], last_rout.inner_act_4dof[3],
+                    last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3]);
+                if (n > 0) {
+                    if (vis_csv) {
+                        fputs(row, vis_csv);
+                    } else if (trigger_mode) {
+                        if (vis_preroll.size() >= 125) vis_preroll.pop_front(); // 2.5s @ 50Hz
+                        vis_preroll.emplace_back(row, static_cast<size_t>(n));
+                    }
+                }
+            }
+
+            // Periodic power-loss protection: fflush every 0.2s, fsync to NAND every 0.5s
+            ++flush_tick;
+            if ((flush_tick % 10) == 0) {
+                if (mcu_csv) fflush(mcu_csv);
+                if (vis_csv) fflush(vis_csv);
+            }
+            if ((flush_tick % 25) == 0) {
+                if (mcu_csv) fsync(fileno(mcu_csv));
+                if (vis_csv) fsync(fileno(vis_csv));
             }
         }
 
