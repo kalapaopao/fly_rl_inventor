@@ -69,17 +69,43 @@ class RlPolicyFlightLoop:
             self._outer_feature_version = int(outer_ckpt.get("outer_feature_version", 1))
             self.trained_fin_neutral_mode = str(outer_ckpt.get("fin_neutral_mode", "cad_zero"))
             self.mixer_version = int(outer_ckpt.get("mixer_version", 1))
+            self._outer_arch = str(outer_ckpt.get("arch", "mlp"))
             outer_hid = int(outer_ckpt.get("outer_hidden_dim", 128))
-            self._outer_net = torch.nn.Sequential(
-                torch.nn.Linear(int(outer_ckpt["actor_dim"]), outer_hid),
-                torch.nn.Tanh(),
-                torch.nn.Linear(outer_hid, outer_hid),
-                torch.nn.Tanh(),
-            )
-            self._outer_head = torch.nn.Linear(outer_hid, 2)
-            self._outer_net.load_state_dict(outer_ckpt["policy_net_state_dict"])
-            self._outer_head.load_state_dict(outer_ckpt["action_net_state_dict"])
-            self._outer_net.eval(); self._outer_head.eval()
+            if self._outer_arch == "gru_v1":
+                gru_in = int(outer_ckpt.get("gru_in_dim", 33))
+                gru_hid = int(outer_ckpt.get("gru_hidden_dim", 128))
+                self._outer_gru_in = gru_in
+                self._outer_gru_hid = gru_hid
+                self._outer_enc = torch.nn.Sequential(
+                    torch.nn.Linear(gru_in, gru_hid),
+                    torch.nn.LayerNorm(gru_hid),
+                    torch.nn.Tanh(),
+                )
+                self._outer_gru = torch.nn.GRU(gru_hid, gru_hid, num_layers=1)
+                self._outer_head_mlp = torch.nn.Sequential(
+                    torch.nn.Linear(gru_hid, gru_hid),
+                    torch.nn.Tanh(),
+                )
+                self._outer_head = torch.nn.Linear(gru_hid, 2)
+                self._outer_enc.load_state_dict(outer_ckpt["enc_state_dict"])
+                self._outer_gru.load_state_dict(outer_ckpt["gru_state_dict"])
+                self._outer_head_mlp.load_state_dict(outer_ckpt["head_mlp_state_dict"])
+                self._outer_head.load_state_dict(outer_ckpt["action_net_state_dict"])
+                self._outer_enc.eval(); self._outer_gru.eval(); self._outer_head_mlp.eval(); self._outer_head.eval()
+                self._outer_net = None
+                self._outer_gru_h = torch.zeros((1, 1, gru_hid), dtype=torch.float32)
+            else:
+                self._outer_net = torch.nn.Sequential(
+                    torch.nn.Linear(int(outer_ckpt["actor_dim"]), outer_hid),
+                    torch.nn.Tanh(),
+                    torch.nn.Linear(outer_hid, outer_hid),
+                    torch.nn.Tanh(),
+                )
+                self._outer_head = torch.nn.Linear(outer_hid, 2)
+                self._outer_net.load_state_dict(outer_ckpt["policy_net_state_dict"])
+                self._outer_head.load_state_dict(outer_ckpt["action_net_state_dict"])
+                self._outer_net.eval(); self._outer_head.eval()
+                self._outer_gru_h = None
             self._outer_mean = outer_ckpt["actor_mean"].numpy().astype(np.float64)
             self._outer_std = np.sqrt(outer_ckpt["actor_var"].numpy().astype(np.float64) + 1e-8)
 
@@ -155,6 +181,8 @@ class RlPolicyFlightLoop:
         uart_jitter_ms = float(self.link_cfg.get("link_jitter_ms", 1.5))
         imu_spi_ms = float(self.link_cfg.get("imu_delay_ms", 3.5))
         self.imu_uplink_delay_s = (imu_spi_ms + uart_delay_ms) / 1000.0
+        if getattr(self, "_outer_arch", "mlp") == "gru_v1":
+            self._outer_gru_h = torch.zeros((1, 1, self._outer_gru_hid), dtype=torch.float32)
         self.cmd_delay_s = uart_delay_ms / 1000.0
         self.cmd_jitter_s = uart_jitter_ms / 1000.0
         self.cmd_drop_prob = float(self.link_cfg.get("drop_probability", 0.0))
@@ -460,7 +488,14 @@ class RlPolicyFlightLoop:
                 norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
                 with torch.no_grad():
                     o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)
-                    raw_cmd = torch.clamp(self._outer_head(self._outer_net(o_t)), -1.0, 1.0).squeeze(0).numpy().astype(np.float64)
+                    if getattr(self, "_outer_arch", "mlp") == "gru_v1":
+                        x_step = o_t[:, -self._outer_gru_in:]
+                        e_t = self._outer_enc(x_step).unsqueeze(0)  # (1, 1, H)
+                        g_out, self._outer_gru_h = self._outer_gru(e_t, self._outer_gru_h)
+                        h_t = self._outer_head_mlp(g_out.squeeze(0))
+                        raw_cmd = torch.clamp(self._outer_head(h_t), -1.0, 1.0).squeeze(0).numpy().astype(np.float64)
+                    else:
+                        raw_cmd = torch.clamp(self._outer_head(self._outer_net(o_t)), -1.0, 1.0).squeeze(0).numpy().astype(np.float64)
                 if fv >= 3:
                     outer_cmd = np.clip(0.70 * raw_cmd + 0.30 * self._prev_outer_cmd, -1.0, 1.0)
                 else:
