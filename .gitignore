@@ -29,7 +29,8 @@ mod/Arrow rack model_215202.stl
 mod/Base_installation_153409.stl
 mod/rack_mechanism/tessellation.npz
 
-# === Large raw flight videos ===
+# === Large raw flight videos (allow lightweight README showcase video) ===
 *.avi
 *.mp4
 *.mov
+!docs/vedio/*.mp4
