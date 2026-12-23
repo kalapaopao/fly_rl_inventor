@@ -2,11 +2,9 @@
 # Unified GC4653 80fps + RL Vision + Gap-Free Triggered Flight Recorder supervisor
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-if [ "${AUTO_BOOT:-0}" = "1" ]; then
-    CONFIG="${FLY_CONFIG_FILE:-$ROOT/config_boot.yaml}"
-else
-    CONFIG="${FLY_CONFIG_FILE:-$ROOT/config.yaml}"
-fi
+BASE_CONFIG="${FLY_CONFIG_FILE:-$ROOT/config.yaml}"
+BOOT_CONFIG="$ROOT/config_boot.yaml"
+CONFIG="$BASE_CONFIG"
 
 config_error() { echo "CONFIG_ERROR: $*" >&2; exit 2; }
 validate_integer() {
@@ -69,65 +67,74 @@ TRIGGER_MODE=true
 MAX_RECORD_S=30
 TRIGGER_COOLDOWN_S=5
 
-[ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
-while IFS= read -r line || [ -n "$line" ]; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    line=${line%%#*}
-    case "$line" in *[![:space:]]*) ;; *) continue;; esac
-    case "$line" in *:*) ;; *) config_error "expected key: value in $CONFIG";; esac
-    key=$(printf '%s' "${line%%:*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    value=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    case "$key" in
-        exposure_mode) EXPOSURE_MODE=$value;;
-        manual_exposure_us) MANUAL_EXP_US=$value;;
-        manual_analog_gain_x1024) MANUAL_AGAIN=$value;;
-        manual_digital_gain_x1024) MANUAL_DGAIN=$value;;
-        manual_isp_gain_x1024) MANUAL_ISPGAIN=$value;;
-        auto_exposure_max_us) AUTO_EXP_MAX_US=$value;;
-        auto_analog_gain_max_x1024) AUTO_AGAIN_MAX=$value;;
-        auto_digital_gain_max_x1024) AUTO_DGAIN_MAX=$value;;
-        auto_isp_gain_max_x1024) AUTO_ISPGAIN_MAX=$value;;
-        black_level_mode) BLC_MODE=$value;;
-        black_level_r) BLC_R=$value;;
-        black_level_gr) BLC_GR=$value;;
-        black_level_gb) BLC_GB=$value;;
-        black_level_b) BLC_B=$value;;
-        tnr_enable) TNR_ENABLE=$value;;
-        jpeg_quality) JPEG_QUALITY=$value;;
-        record_stride) RECORD_STRIDE=$value;;
-        web_fps) WEB_FPS=$value;;
-        run_seconds) RUN_SECONDS=$value;;
-        record_enable) RECORD_ENABLE=$value;;
-        web_ip) WEB_BIND=$value;;
-        display_enable) DISPLAY_ENABLE=$value;;
-        osd_enable) OSD_ENABLE=$value;;
-        detect_enable) DETECT_ENABLE=$value;;
-        detect_stride) DETECT_STRIDE=$value;;
-        crop_width) CROP_WIDTH=$value;;
-        full_frame_stride) FULL_FRAME_STRIDE=$value;;
-        yuv_y_min) YUV_Y_MIN=$value;;
-        yuv_u_max) YUV_U_MAX=$value;;
-        yuv_v_max) YUV_V_MAX=$value;;
-        yuv_chroma_excess_min) YUV_CHROMA_EXCESS_MIN=$value;;
-        white_core_fusion) WHITE_CORE_FUSION=$value;;
-        yolo_gate_enable) YOLO_GATE_ENABLE=$value;;
-        cam_fx) CAM_FX=$value;;
-        cam_fy) CAM_FY=$value;;
-        cam_cx) CAM_CX=$value;;
-        cam_cy) CAM_CY=$value;;
-        rl_enable) RL_ENABLE=$value;;
-        rl_model) RL_MODEL=$value;;
-        uart_enable) UART_ENABLE=$value;;
-        uart_device) UART_DEVICE=$value;;
-        uart_baud) UART_BAUD=$value;;
-        uart_rate_hz) UART_RATE_HZ=$value;;
-        flight_log_enable) FLIGHT_LOG_ENABLE=$value;;
-        trigger_mode) TRIGGER_MODE=$value;;
-        max_record_s) MAX_RECORD_S=$value;;
-        trigger_cooldown_s) TRIGGER_COOLDOWN_S=$value;;
-        *) config_error "unknown key $key";;
-    esac
-done < "$CONFIG"
+load_config_file() {
+    cfg_file=$1
+    [ -r "$cfg_file" ] || config_error "missing/unreadable $cfg_file"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | tr -d '\r')
+        line=${line%%#*}
+        case "$line" in *[![:space:]]*) ;; *) continue;; esac
+        case "$line" in *:*) ;; *) config_error "expected key: value in $cfg_file";; esac
+        key=$(printf '%s' "${line%%:*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        value=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$key" in
+            exposure_mode) EXPOSURE_MODE=$value;;
+            manual_exposure_us) MANUAL_EXP_US=$value;;
+            manual_analog_gain_x1024) MANUAL_AGAIN=$value;;
+            manual_digital_gain_x1024) MANUAL_DGAIN=$value;;
+            manual_isp_gain_x1024) MANUAL_ISPGAIN=$value;;
+            auto_exposure_max_us) AUTO_EXP_MAX_US=$value;;
+            auto_analog_gain_max_x1024) AUTO_AGAIN_MAX=$value;;
+            auto_digital_gain_max_x1024) AUTO_DGAIN_MAX=$value;;
+            auto_isp_gain_max_x1024) AUTO_ISPGAIN_MAX=$value;;
+            black_level_mode) BLC_MODE=$value;;
+            black_level_r) BLC_R=$value;;
+            black_level_gr) BLC_GR=$value;;
+            black_level_gb) BLC_GB=$value;;
+            black_level_b) BLC_B=$value;;
+            tnr_enable) TNR_ENABLE=$value;;
+            jpeg_quality) JPEG_QUALITY=$value;;
+            record_stride) RECORD_STRIDE=$value;;
+            web_fps) WEB_FPS=$value;;
+            run_seconds) RUN_SECONDS=$value;;
+            record_enable) RECORD_ENABLE=$value;;
+            web_ip) WEB_BIND=$value;;
+            display_enable) DISPLAY_ENABLE=$value;;
+            osd_enable) OSD_ENABLE=$value;;
+            detect_enable) DETECT_ENABLE=$value;;
+            detect_stride) DETECT_STRIDE=$value;;
+            crop_width) CROP_WIDTH=$value;;
+            full_frame_stride) FULL_FRAME_STRIDE=$value;;
+            yuv_y_min) YUV_Y_MIN=$value;;
+            yuv_u_max) YUV_U_MAX=$value;;
+            yuv_v_max) YUV_V_MAX=$value;;
+            yuv_chroma_excess_min) YUV_CHROMA_EXCESS_MIN=$value;;
+            white_core_fusion) WHITE_CORE_FUSION=$value;;
+            yolo_gate_enable) YOLO_GATE_ENABLE=$value;;
+            cam_fx) CAM_FX=$value;;
+            cam_fy) CAM_FY=$value;;
+            cam_cx) CAM_CX=$value;;
+            cam_cy) CAM_CY=$value;;
+            rl_enable) RL_ENABLE=$value;;
+            rl_model) RL_MODEL=$value;;
+            uart_enable) UART_ENABLE=$value;;
+            uart_device) UART_DEVICE=$value;;
+            uart_baud) UART_BAUD=$value;;
+            uart_rate_hz) UART_RATE_HZ=$value;;
+            flight_log_enable) FLIGHT_LOG_ENABLE=$value;;
+            trigger_mode) TRIGGER_MODE=$value;;
+            max_record_s) MAX_RECORD_S=$value;;
+            trigger_cooldown_s) TRIGGER_COOLDOWN_S=$value;;
+            *) config_error "unknown key $key in $cfg_file";;
+        esac
+    done < "$cfg_file"
+}
+
+load_config_file "$BASE_CONFIG"
+if [ "${AUTO_BOOT:-0}" = "1" ] && [ -r "$BOOT_CONFIG" ]; then
+    load_config_file "$BOOT_CONFIG"
+    CONFIG="$BASE_CONFIG+$BOOT_CONFIG"
+fi
 
 [ -n "${UART_DEVICE_OVERRIDE:-}" ] && UART_DEVICE="$UART_DEVICE_OVERRIDE"
 [ -n "${MAX_RECORD_S_OVERRIDE:-}" ] && MAX_RECORD_S="$MAX_RECORD_S_OVERRIDE"
