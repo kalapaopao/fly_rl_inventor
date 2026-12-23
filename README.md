@@ -83,6 +83,12 @@ flowchart LR
 ### 1. 启动极简图形工作台（推荐）
 提供 4 个核心入口：**单次 60 FPS 流畅试飞**、**场景随机化参数面板**、**通讯链路面板**、**MuJoCo Warp GPU 训练面板**。
 
+<div align="center">
+  <img src="docs/images/env_randomization_panel.jpg" alt="Warp 环境参数管理与发射扇区随机化面板" width="820" />
+  <br/>
+  <sub>▲ Warp 环境参数管理面板（支持发射扇区 `24.5~26.5 m / 40°`、风场/温湿度、IMU 噪声、视觉退化与域随机化参数可视化配置）</sub>
+</div>
+
 ```bash
 # WSL / Linux
 cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 ~/.venvs/licheerv-sim/bin/python -B warp_acceptance_panel.py
