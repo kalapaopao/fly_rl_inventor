@@ -6,7 +6,7 @@
 
 整个飞控采用**内外环分层架构**：
 - **外环（LicheeRV Nano，50 Hz）**：看绿灯，算目标过载指令 `(ax_cmd, ay_cmd)`（单位 `m/s²`），通过串口发给 STM32。
-- **内环（STM32，50 Hz 推理 + 330 Hz 舵机 PWM）**：只看本机 6 轴 IMU 和目标 `(ax_cmd, ay_cmd)`，用纯 C 神经网络（`90 → 128 → 128 → 4`，约 112 KB Flash，**< 0.5 ms/次**）直接输出 4 路尾舵偏角，稳定机身并跟踪目标过载。
+- **内环（STM32，50 Hz 推理 + 330 Hz 舵机 PWM）**：只看本机 6 轴 IMU 和目标 `(ax_cmd, ay_cmd)`，用纯 C 神经网络（`90 → 128 → 128 → 4`，**INT8 逐行量化后仅 30.5 KB Flash**，**< 0.5 ms/次**）直接输出 4 路尾舵偏角，稳定机身并跟踪目标过载。
 
 **本次交付目的**：先把内环跑在 STM32 上**实飞一次**，同时把**通信、尾流板/舵机响应、重力姿态、空气阻力**全量录下来，用配套 Python 脚本直接算出**真实环境 vs 仿真环境的差距（Sim2Real Gap）**。
 
@@ -86,7 +86,7 @@ Payload 结构体 `UartV2_McuStatePayload_t`（`#pragma pack(1)`，与现有 `ua
 stm32_handover_pack/
 ├── README_电控交接文档.md              # 本文档
 ├── stm32_src/                          # 直接拷贝进 STM32 工程编译（零外部库依赖）
-│   ├── inner_loop_weights.h            # 已导出好的真实权重（best_inner_loop.pt，~112.7 KB）
+│   ├── inner_loop_weights.h            # 已导出好的 INT8 量化真实权重（仅 30.5 KB Flash，平均误差 0.28%）
 │   ├── inner_loop_ctrl.h / .c          # 50Hz RL 推理 + v2 抗饱和混控 + 200Hz 重力/空气阻力估算
 │   ├── uart_v2_link.h / .c             # Nano <-> STM32 串口 v2 协议解析与打包（CMD 0x05 / 0x02）
 │   ├── flight_telemetry_log.h / .c     # 150 字节定长二进制黑匣子（含 CRC16，50Hz 仅 7.5 KB/s）

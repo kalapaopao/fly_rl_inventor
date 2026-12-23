@@ -61,9 +61,36 @@ def settings(path=None, *, config=None):
     validate_servo_link(c.setdefault('servo_link',base_json['servo_link']))
     for sec in DOMAIN_SPECS:
         validate_domain_section(sec,c.setdefault(sec,copy.deepcopy(base_json[sec])))
+    if 'vision_stress_dr' in c:
+        validate_vision_stress_dr(c['vision_stress_dr'])
     from warp_link_settings import runtime_config
     runtime_config(c)  # optional additive section; legacy JSON remains valid
     return c
+
+
+def validate_vision_stress_dr(section):
+    if not isinstance(section, dict) or type(section.get('enabled')) is not bool:
+        raise ValueError('vision_stress_dr.enabled 必须为 true 或 false')
+    ratios = ['normal_ratio', 'heavy_drop_ratio', 'mid_third_cutoff_ratio', 'late_open_ratio']
+    total = 0.0
+    for k in ratios:
+        v = section.get(k)
+        if type(v) not in (int, float) or not np.isfinite(v) or not (0.0 <= v <= 1.0):
+            raise ValueError(f'vision_stress_dr.{k} 必须在 [0.0, 1.0] 范围内')
+        total += float(v)
+    if section['enabled'] and total <= 1e-6:
+        raise ValueError('vision_stress_dr 启用时四种工况比例之和必须大于 0')
+    for k, lo_lim, hi_lim in (
+        ('heavy_drop_prob_range', 0.0, 0.98),
+        ('mid_cutoff_t_air_s_range', 0.2, 3.5),
+        ('late_open_t_air_s_range', 0.0, 3.0),
+    ):
+        r = section.get(k)
+        if not isinstance(r, list) or len(r) != 2 or any(type(x) not in (int, float) for x in r) or not np.isfinite(r).all():
+            raise ValueError(f'vision_stress_dr.{k} 必须是长度为2的数值范围 [low, high]')
+        if not (lo_lim <= r[0] <= r[1] <= hi_lim):
+            raise ValueError(f'vision_stress_dr.{k} 须满足 {lo_lim} <= low <= high <= {hi_lim}')
+    return section
 
 
 def validate_domain_section(name,section):

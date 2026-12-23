@@ -375,6 +375,26 @@
       ]
     }
   },
+  "vision_stress_dr": {
+    "guide": "真机严苛视觉压力随机化（方案A GRU抗1/3视觉断帧训练用）：4种工况按比例抽样（正常视觉、高随机丢帧、中段1/3后末段盲飞、晚开眼仅末段1/3可见），修改保存后下次训练生效。",
+    "enabled": true,
+    "normal_ratio": 0.35,
+    "heavy_drop_ratio": 0.25,
+    "mid_third_cutoff_ratio": 0.2,
+    "late_open_ratio": 0.2,
+    "heavy_drop_prob_range": [
+      0.3,
+      0.65
+    ],
+    "mid_cutoff_t_air_s_range": [
+      1.15,
+      1.55
+    ],
+    "late_open_t_air_s_range": [
+      0.9,
+      1.35
+    ]
+  },
   "launch_rail": {
     "guide": "0.5m倾斜发射滑轨与滑块挂钩弹射机构：飞船180度倒置使机腹两个小挂钩朝向地面，勾住下方滑块销轴，滑块骑在0.5m导轨上方沿约33度滑轨滑行至约0.7m最高点离轨起飞。",
     "enabled": true,

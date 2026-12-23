@@ -214,33 +214,60 @@ void InnerLoop_Step50Hz(
     /* 2. FC1 (90 -> 128) + Tanh */
     float h1[INNER_HIDDEN_DIM];
     for (int i = 0; i < INNER_HIDDEN_DIM; ++i) {
+#if INNER_WEIGHTS_INT8
+        float acc = 0.0f;
+        const int8_t *w = INNER_FC1_W_Q[i];
+        for (int j = 0; j < INNER_ACTOR_DIM; ++j) {
+            acc += (float)w[j] * x[j];
+        }
+        h1[i] = tanhf(acc * INNER_FC1_S[i] + INNER_FC1_B[i]);
+#else
         float acc = INNER_FC1_B[i];
         const float *w = INNER_FC1_W[i];
         for (int j = 0; j < INNER_ACTOR_DIM; ++j) {
             acc += w[j] * x[j];
         }
         h1[i] = tanhf(acc);
+#endif
     }
 
     /* 3. FC2 (128 -> 128) + Tanh */
     float h2[INNER_HIDDEN_DIM];
     for (int i = 0; i < INNER_HIDDEN_DIM; ++i) {
+#if INNER_WEIGHTS_INT8
+        float acc = 0.0f;
+        const int8_t *w = INNER_FC2_W_Q[i];
+        for (int j = 0; j < INNER_HIDDEN_DIM; ++j) {
+            acc += (float)w[j] * h1[j];
+        }
+        h2[i] = tanhf(acc * INNER_FC2_S[i] + INNER_FC2_B[i]);
+#else
         float acc = INNER_FC2_B[i];
         const float *w = INNER_FC2_W[i];
         for (int j = 0; j < INNER_HIDDEN_DIM; ++j) {
             acc += w[j] * h1[j];
         }
         h2[i] = tanhf(acc);
+#endif
     }
 
     /* 4. Action Head (128 -> 4) + Clamp [-1, 1] */
     for (int i = 0; i < INNER_ACTION_DIM; ++i) {
+#if INNER_WEIGHTS_INT8
+        float acc = 0.0f;
+        const int8_t *w = INNER_ACT_W_Q[i];
+        for (int j = 0; j < INNER_HIDDEN_DIM; ++j) {
+            acc += (float)w[j] * h2[j];
+        }
+        out_act[i] = clampf(acc * INNER_ACT_S[i] + INNER_ACT_B[i], -1.0f, 1.0f);
+#else
         float acc = INNER_ACT_B[i];
         const float *w = INNER_ACT_W[i];
         for (int j = 0; j < INNER_HIDDEN_DIM; ++j) {
             acc += w[j] * h2[j];
         }
         out_act[i] = clampf(acc, -1.0f, 1.0f);
+#endif
         ctrl->prev_act[i] = out_act[i];
     }
 

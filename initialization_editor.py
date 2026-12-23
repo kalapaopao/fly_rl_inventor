@@ -47,7 +47,8 @@ LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m
  aero_uncertainty='气动系数与四尾板零位随机化',cl_alpha_scale='升力斜率倍率',drag_scale='阻力系数倍率',stall_angle_offset_deg='失速角偏移 °',cp_offset_chord='压心偏移 (弦长比)',fin_trim_half_range_deg='四尾板独立零位半幅 °',fixed_wing_twist_half_range_deg='四固定X翼微扭转半幅 °',
  launch_tip_off='弹射离架初始角速度冲击',initial_roll_deg='初始装填滚转角 °',pitch_rate_deg_s='俯仰初角速度 °/s',yaw_rate_deg_s='偏航初角速度 °/s',roll_rate_deg_s='滚转初角速度 °/s',
  gust_pulse='短时阵风脉冲',peak_speed_m_s='阵风峰值风速 m/s',start_s_range='阵风开始时间范围 s',duration_s_range='阵风持续时长范围 s',
- perception_and_contact='视觉退化与停机板摩擦随机化',camera_pitch_offset_deg='相机安装俯仰微偏 °',camera_yaw_offset_deg='相机安装偏航微偏 °',vision_pixel_jitter_px='检测像素抖动 px',vision_dropout_prob='视觉随机漏检率',landing_plate_friction='停机板摩擦系数')
+ perception_and_contact='视觉退化与停机板摩擦随机化',camera_pitch_offset_deg='相机安装俯仰微偏 °',camera_yaw_offset_deg='相机安装偏航微偏 °',vision_pixel_jitter_px='检测像素抖动 px',vision_dropout_prob='视觉随机漏检率',landing_plate_friction='停机板摩擦系数',
+ vision_stress_dr='真机1/3视觉压力随机化（GRU训练）',normal_ratio='正常视觉局占比',heavy_drop_ratio='高随机丢帧局占比',mid_third_cutoff_ratio='中段1/3后末段盲飞占比',late_open_ratio='晚开眼末段1/3视觉占比',heavy_drop_prob_range='高随机丢帧概率范围',mid_cutoff_t_air_s_range='末段断灯盲飞开始时刻范围 s',late_open_t_air_s_range='晚开眼首次见灯时刻范围 s')
 
 
 def validate(c):

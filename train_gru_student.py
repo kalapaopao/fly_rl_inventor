@@ -162,10 +162,28 @@ class VisionStressController:
       3 (20%): Late-acquisition 1/3 vision (drop=1.0 before t_open in [0.90, 1.35]s)
     """
 
-    def __init__(self, n_envs: int, device: torch.device, seed: int = 1234):
+    def __init__(self, n_envs: int, device: torch.device, seed: int = 1234, cfg: dict | None = None):
         self.n_envs = n_envs
         self.device = device
         self.gen = torch.Generator(device=device).manual_seed(seed)
+        if cfg is None:
+            cfg_path = ROOT / "simulation_randomization.json"
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("vision_stress_dr", {})
+            except Exception:
+                cfg = {}
+        self.enabled = bool(cfg.get("enabled", True))
+        r0 = max(0.0, float(cfg.get("normal_ratio", 0.35)))
+        r1 = max(0.0, float(cfg.get("heavy_drop_ratio", 0.25)))
+        r2 = max(0.0, float(cfg.get("mid_third_cutoff_ratio", 0.20)))
+        r3 = max(0.0, float(cfg.get("late_open_ratio", 0.20)))
+        tot = max(r0 + r1 + r2 + r3, 1e-6)
+        self.c1 = r0 / tot
+        self.c2 = (r0 + r1) / tot
+        self.c3 = (r0 + r1 + r2) / tot
+        self.drop_lo, self.drop_hi = [float(x) for x in cfg.get("heavy_drop_prob_range", [0.30, 0.65])]
+        self.cut_lo, self.cut_hi = [float(x) for x in cfg.get("mid_cutoff_t_air_s_range", [1.15, 1.55])]
+        self.open_lo, self.open_hi = [float(x) for x in cfg.get("late_open_t_air_s_range", [0.90, 1.35])]
         self.mode = torch.zeros(n_envs, device=device, dtype=torch.long)
         self.rand_drop = torch.zeros(n_envs, device=device, dtype=torch.float32)
         self.t_cut = torch.full((n_envs,), 9.9, device=device, dtype=torch.float32)
@@ -177,15 +195,18 @@ class VisionStressController:
         if n == 0:
             return
         self.base_drop[ids] = env_base_drop[ids]
+        if not self.enabled:
+            self.mode[ids] = 0
+            return
         u = torch.rand(n, device=self.device, generator=self.gen)
         m = torch.zeros(n, device=self.device, dtype=torch.long)
-        m = torch.where(u >= 0.35, torch.ones_like(m), m)
-        m = torch.where(u >= 0.60, torch.full_like(m, 2), m)
-        m = torch.where(u >= 0.80, torch.full_like(m, 3), m)
+        m = torch.where(u >= self.c1, torch.ones_like(m), m)
+        m = torch.where(u >= self.c2, torch.full_like(m, 2), m)
+        m = torch.where(u >= self.c3, torch.full_like(m, 3), m)
         self.mode[ids] = m
-        self.rand_drop[ids] = 0.30 + 0.35 * torch.rand(n, device=self.device, generator=self.gen)
-        self.t_cut[ids] = 1.15 + 0.40 * torch.rand(n, device=self.device, generator=self.gen)
-        self.t_open[ids] = 0.90 + 0.45 * torch.rand(n, device=self.device, generator=self.gen)
+        self.rand_drop[ids] = self.drop_lo + (self.drop_hi - self.drop_lo) * torch.rand(n, device=self.device, generator=self.gen)
+        self.t_cut[ids] = self.cut_lo + (self.cut_hi - self.cut_lo) * torch.rand(n, device=self.device, generator=self.gen)
+        self.t_open[ids] = self.open_lo + (self.open_hi - self.open_lo) * torch.rand(n, device=self.device, generator=self.gen)
 
     def apply(self, env: OuterLoopGuidedEnv):
         t_air = env.t_air

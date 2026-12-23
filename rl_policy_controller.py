@@ -69,6 +69,7 @@ class RlPolicyFlightLoop:
             self._outer_feature_version = int(outer_ckpt.get("outer_feature_version", 1))
             self.trained_fin_neutral_mode = str(outer_ckpt.get("fin_neutral_mode", "cad_zero"))
             self.mixer_version = int(outer_ckpt.get("mixer_version", 1))
+            self._mask_t_air = bool(outer_ckpt.get("mask_t_air", False))
             self._outer_arch = str(outer_ckpt.get("arch", "mlp"))
             outer_hid = int(outer_ckpt.get("outer_hidden_dim", 128))
             if self._outer_arch == "gru_v1":
@@ -485,6 +486,8 @@ class RlPolicyFlightLoop:
                         self._vis_seen_ever,
                     ], dtype=np.float64)
                     raw_outer = np.concatenate([raw_outer, extra], axis=0)
+                if fv >= 3 and getattr(self, "_mask_t_air", False) and raw_outer.shape[0] >= 221:
+                    raw_outer[220] = 0.0
                 norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
                 with torch.no_grad():
                     o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)
