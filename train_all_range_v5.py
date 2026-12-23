@@ -34,9 +34,9 @@ ROOT = Path(__file__).resolve().parent
 MODELS_ROOT = ROOT / "runs" / "rl_models"
 
 REF_RADIUS_M = 22.0
-REF_SPEED_M_S = 17.36
-SPEED_SLOPE = 0.54
-SPEED_SCATTER = 0.25
+REF_SPEED_M_S = 17.12
+SPEED_SLOPE = 0.485
+SPEED_SCATTER = 0.18
 
 
 def patch_env_range(env: OuterLoopGuidedEnv, r_min: float, r_max: float, scatter: float = SPEED_SCATTER):
