@@ -933,6 +933,7 @@ int main(int argc, char** argv) {
            g_detect_on ? "on" : "off", g_rl_on ? "on" : "off", g_yolo_gate_on ? "on" : "off");
 
     unsigned long count = 0, dups = 0, timeouts = 0, frame_idx = 0;
+    unsigned consecutive_vi_err = 0;
     unsigned long det_calls = 0, det_hits = 0, rl_steps = 0, flush_tick = 0;
     double vis_ms_sum = 0.0, rl_ms_sum = 0.0, last_vis_us = 0.0;
     uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
@@ -947,7 +948,19 @@ int main(int argc, char** argv) {
 
     while (running) {
         VIDEO_FRAME_INFO_S frame{};
-        if (CVI_VI_GetChnFrame(0, 0, &frame, 1000)) { if (running) ++timeouts; continue; }
+        if (CVI_VI_GetChnFrame(0, 0, &frame, 1000)) {
+            if (running) {
+                ++timeouts;
+                if (++consecutive_vi_err >= 5) {
+                    fprintf(stderr, "VI_FATAL_TIMEOUT consecutive=%u, exiting for watchdog recovery\n", consecutive_vi_err);
+                    ++errors;
+                    running = 0;
+                    break;
+                }
+            }
+            continue;
+        }
+        consecutive_vi_err = 0;
         const double t = now_s();
 
         if (!diag_applied && t - start > 2.0) {
