@@ -58,6 +58,7 @@ def evaluate_outer(
     n_episodes: int = 50,
     outer_obs_stack: int = 10,
     feature_version: int = OUTER_FEATURE_VERSION,
+    target_mode: str = "base",
 ) -> dict:
     n = max(1, int(n_episodes))
     eval_cur = 1.0 if curriculum > 1.05 else float(curriculum)
@@ -72,7 +73,13 @@ def evaluate_outer(
         scene_bundle=scene_bundle,
         outer_obs_stack=outer_obs_stack,
         feature_version=feature_version,
+        target_mode=target_mode,
     )
+    if target_mode == "outpost":
+        ls = env.env.rand_cfg["launch_speed"]
+        ls["ref_speed_m_s"] = 14.1
+        ls["value_m_s"] = 14.1
+        ls["range_m_s"] = [13.4, 14.8]
     obs = env.reset_all()
     done_once = np.zeros(n, dtype=bool)
     codes = np.zeros(n, dtype=int)
@@ -222,6 +229,7 @@ def main():
     parser.add_argument("--reset-std", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-name", type=str, default=None)
+    parser.add_argument("--target-mode", type=str, default="base", choices=["base", "outpost"])
     args = parser.parse_args()
 
     if args.cpu_threads > 0:
@@ -295,6 +303,7 @@ def main():
             outer_hidden_dim=int(actor_hidden),
             fin_neutral_mode="flow_aligned",
             mixer_version=2,
+            target_mode=str(args.target_mode),
             obs_stack=int(obs_stack),
             num_timesteps=0,
             best_eval_reward=-1e9,
@@ -315,7 +324,13 @@ def main():
         scene_bundle=scene_bundle,
         outer_obs_stack=obs_stack,
         feature_version=feature_version,
+        target_mode=str(args.target_mode),
     )
+    if args.target_mode == "outpost":
+        ls = env.env.rand_cfg["launch_speed"]
+        ls["ref_speed_m_s"] = 14.1
+        ls["value_m_s"] = 14.1
+        ls["range_m_s"] = [13.4, 14.8]
 
     net = GpuAsymmetricActorCritic(env.actor_dim, env.critic_dim, 2, actor_hidden=actor_hidden).to(device)
     actor_rms = TorchRunningMeanStd((env.actor_dim,), device=device)
@@ -548,7 +563,7 @@ def main():
                 ev = evaluate_outer(
                     inner_ckpt, net, actor_rms, scene_bundle, cur,
                     n_episodes=int(args.eval_episodes), outer_obs_stack=obs_stack,
-                    feature_version=feature_version,
+                    feature_version=feature_version, target_mode=str(args.target_mode),
                 )
                 state["last_eval"] = ev
                 hist_rec = dict(type="eval", step=int(num_timesteps), **ev)

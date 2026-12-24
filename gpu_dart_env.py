@@ -426,6 +426,7 @@ class GpuDartVecEnv:
         warp_nconmax: int = 32,
         warp_njmax: int = 64,
         obs_stack: int = 10,
+        target_mode: str = "base",
     ):
         self.num_envs = int(num_envs)
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -510,8 +511,10 @@ class GpuDartVecEnv:
 
         self.ship_col_pts = _t(ref["ship_col_pts"])            # (N_p, 3)
         self.nose_offset_b = _t([0.0, 0.0, -0.095])            # (3,)
+        self.target_mode = str(target_mode).strip().lower()
+        self.base_anchor_world = _t(ref["target_world"])       # (3,) fixed base anchor for launch sector sampling
         self.green_world = _t(ref["green_world"])              # (3,)
-        self.landing_target_world = _t(ref["landing_target_world"])  # (3,) exact base_landing_plate center
+        self.landing_target_world = _t(ref["landing_target_world"])  # (3,) exact target landing plate center
         self.target_world = _t(ref["target_world"])                  # (3,) +8cm aim funnel above plate
         self.floor_z = float(ref.get("floor_z", 0.0))
         self.floor_contact_margin = 0.001
@@ -821,6 +824,21 @@ class GpuDartVecEnv:
                 ship_mask[g] = True
         self._warp_ship_mask = ship_mask
         self._warp_target_gid = int(mjm.geom("base_landing_plate").id)
+        if self.target_mode == "outpost":
+            ogid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "outpost_landing_plate")
+            if ogid >= 0:
+                self._warp_target_gid = int(ogid)
+                mjd_tmp = mujoco.MjData(mjm)
+                mujoco.mj_forward(mjm, mjd_tmp)
+                p_out = np.array(mjd_tmp.geom_xpos[ogid], dtype=np.float32)
+                self.landing_target_world = torch.as_tensor(p_out, device=self.device, dtype=self.dtype)
+                self.target_world = torch.as_tensor(p_out + np.array([0.0, 0.0, 0.08], dtype=np.float32), device=self.device, dtype=self.dtype)
+                osid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "outpost_green_light")
+                if osid >= 0:
+                    g_out = np.array(mjd_tmp.site_xpos[osid], dtype=np.float32)
+                else:
+                    g_out = p_out + np.array([0.0, -0.0977, -0.0740], dtype=np.float32)
+                self.green_world = torch.as_tensor(g_out, device=self.device, dtype=self.dtype)
         self._warp_floor_gid = int(mjm.geom("floor").id)
         upper_mask = torch.zeros(ngeom, dtype=torch.bool, device=self.device)
         for n in ("base_upper_housing", "base_upper_wing_left", "base_upper_wing_right"):
@@ -1225,14 +1243,15 @@ class GpuDartVecEnv:
         r_lo, r_hi = float(pos_cfg["inner_radius_m"]), float(pos_cfg["outer_radius_m"])
         radius = r_ref + geom_scale * (self._u(n, r_lo, r_hi) - r_ref) if (pos_cfg["enabled"] and dr) else torch.full((n,), r_ref, device=dev, dtype=dt)
         sec_half = 0.5 * float(pos_cfg["sector_angle_deg"])
-        sec_deg = geom_scale * self._u(n, -sec_half, sec_half) if (pos_cfg["enabled"] and dr) else torch.zeros(n, device=dev, dtype=dt)
+        sec_center = float(pos_cfg.get("sector_center_deg", 0.0))
+        sec_deg = sec_center + (geom_scale * self._u(n, -sec_half, sec_half) if (pos_cfg["enabled"] and dr) else torch.zeros(n, device=dev, dtype=dt))
         h_lo, h_hi = float(pos_cfg["height"]["min_m"]), float(pos_cfg["height"]["max_m"])
         h_mid = 0.5 * (h_lo + h_hi)
         launch_h = h_mid + geom_scale * (self._u(n, h_lo, h_hi) - h_mid) if (pos_cfg["height"]["enabled"] and dr) else torch.full((n,), h_mid, device=dev, dtype=dt)
 
         sec_rad = sec_deg * (math.pi / 180.0)
-        muzzle_x = self.target_world[0] + radius * torch.sin(sec_rad)
-        muzzle_y = self.target_world[1] - radius * torch.cos(sec_rad)
+        muzzle_x = self.base_anchor_world[0] + radius * torch.sin(sec_rad)
+        muzzle_y = self.base_anchor_world[1] - radius * torch.cos(sec_rad)
         muzzle_pos = torch.stack((muzzle_x, muzzle_y, launch_h), dim=-1)
 
         dx_t = self.target_world[0] - muzzle_x

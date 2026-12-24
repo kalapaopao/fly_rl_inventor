@@ -56,7 +56,7 @@ LAUNCH_POS = (0.0, 0.0, 1.10)                 # replaced at import time, see bel
 # 25 m is out of reach at 15 m/s: a level shot tops out at v^2/g = 22.9 m, so
 # there is no ballistic solution.  25 m/s needs only ~11.5 deg of elevation.
 LAUNCH_SPEED = 25.0                 # m/s toward the base
-BASE_Y = 25.0                       # base face distance from the launch point
+BASE_Y = 23.514                     # RoboMaster 2027 field-aligned Base Y (Launcher at (-6.674, 0), dist=24.443 m)
 
 TIMESTEP = 0.001
 STEPS_PER_FRAME = 8                 # 0.008 s per frame
@@ -153,7 +153,7 @@ FIELD_PARTS = {
     "field_rack": {
         "file": "field_rack_6_c.stl",
         "material": "rail_mat",
-        "world_pos": (0.0, 0.0, 0.0),
+        "world_pos": (-6.674, 0.0, 0.0),
         "collision": False,
         # the exported STL is upright with its rail pointing along -X; the base
         # sits at +Y, so yaw the rack by -90 deg to aim the rail down-range
@@ -163,7 +163,10 @@ FIELD_PARTS = {
         "file": "field_outpost_small_c.stl",
         "material": "outpost_mat",
         "colors": "outpost_colors",
-        "world_pos": (-3.5, 12.0, 0.0),
+        # RoboMaster 2027 field-aligned blueprint: Base(0,23.514), Outpost(-3.900,14.949), Rack(-6.674,0)
+        "world_pos": (-3.900, 14.949, 0.0),
+        # Intrinsic xyz: Rx(+90)@Ry(-90) maps +Y(height)->+Z and +X(green light)->-Y (same facing as field_base)
+        "euler": (1.5707963, -1.5707963, 0.0),
         "collision": True,
     },
 }
@@ -330,14 +333,14 @@ def load_color_groups(spec):
 
 
 def euler_matrix(eul):
-    """Rotation matrix for MuJoCo's default xyz euler convention (Rx then Ry then Rz)."""
+    """Rotation matrix for MuJoCo's default intrinsic xyz euler convention (Rx @ Ry @ Rz)."""
     cx, sx = math.cos(eul[0]), math.sin(eul[0])
     cy, sy = math.cos(eul[1]), math.sin(eul[1])
     cz, sz = math.cos(eul[2]), math.sin(eul[2])
     rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
     ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    return rz @ ry @ rx
+    return rx @ ry @ rz
 
 
 def rotated_lowest_z(path, eul):
@@ -420,6 +423,9 @@ def field_installations_block():
         if name == 'field_base' and spec['file'] == 'field_base_153409.stl':
             from landing_collision import collision_xml
             proxy = collision_xml()
+        elif name == 'field_outpost' and spec.get("collision", True):
+            from landing_collision import outpost_collision_xml
+            proxy = outpost_collision_xml()
         elif spec.get("collision", True):
             points = rotated_points(path, eul or (0.0, 0.0, 0.0))
             proxy_center = (points.min(axis=0) + points.max(axis=0)) / 2.0
@@ -439,11 +445,18 @@ def field_installations_block():
         visibility = ' rgba="0 0 0 0"' if groups else ""
         from base_light import lens_xml
         lens = lens_xml() if name == 'field_base' and spec['file'] == 'field_base_153409.stl' else ''
+        outpost_extras = ''
+        if name == 'field_outpost':
+            outpost_extras = (
+                '\n      <geom name="field_outpost_base_cover" type="cylinder" size="0.235 0.195" '
+                'pos="-0.283 0.0 -0.535" rgba="0.16 0.16 0.17 1" contype="0" conaffinity="0" group="1"/>'
+                '\n      <site name="outpost_green_light" pos="-0.283 -0.193 0.603" size="0.02" rgba="0 1 0 0"/>'
+            )
         blocks.append(f"""<body name="{name}" {pos_attr}>
       <geom name="{name}_mesh" type="mesh" mesh="{name}"{euler_attr}
             {visual_material}{visibility} contype="0" conaffinity="0" group="1"/>{proxy}
       {chr(10).join(color_geoms)}
-      {lens}
+      {lens}{outpost_extras}
       {('<site name="field_base_front" pos="0 -0.1 0" size="0.001" rgba="0 0 0 0"/>') if name == 'field_base' and 'front_axis' in spec else ''}
     </body>""")
 

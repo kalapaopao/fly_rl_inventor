@@ -82,6 +82,7 @@ class OuterLoopGuidedEnv:
         scene_bundle: dict | None = None,
         outer_obs_stack: int = 10,
         feature_version: int = OUTER_FEATURE_VERSION,
+        target_mode: str = "base",
     ):
         self.device = torch.device(device)
         self.feature_version = int(feature_version)
@@ -101,6 +102,7 @@ class OuterLoopGuidedEnv:
             warp_nconmax=32,
             warp_njmax=64,
             obs_stack=outer_obs_stack,
+            target_mode=target_mode,
         )
         self.num_envs = self.env.num_envs
         if self.feature_version >= 3:

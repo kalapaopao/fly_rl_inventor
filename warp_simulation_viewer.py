@@ -135,7 +135,7 @@ def main(argv=None):
     preview=WarpPreview(a)
     print('PHYSICS=MuJoCo Warp CUDA; rendering=kinematic mirror; CPU integration=disabled; no training.',flush=True)
     print('VISUAL=original full CAD' if not a.collision_view else 'VISUAL=explicit collision diagnostic',flush=True)
-    print('SPACE launch/pause; R replay; N next seed; 1 overview / 2 follow / 3 front (0 deg) / 4 vision (0 deg) / 5 base. H guides; P parameters; Z zones; TAB native sidebars.',flush=True)
+    print('SPACE launch/pause; R replay; N next seed; 1 overview / 2 follow / 3 front (0 deg) / 4 vision (0 deg) / 5 base / 6 outpost. H guides; P parameters; Z zones; TAB native sidebars.',flush=True)
     try:
         if a.headless:
             for _ in range(math.ceil(a.seconds/.02)+3):
@@ -167,7 +167,7 @@ def main(argv=None):
                         elif key in [ord('R'),ord('r'),ord('N'),ord('n')]:
                             preview.reset(preview.seed+(1 if key in [ord('N'),ord('n')] else 0));running=False;region_count=None
                             with handle.lock():set_camera(handle.cam,preview,view)
-                        elif key in [49,50,51,52,53]:
+                        elif key in [49,50,51,52,53,54]:
                             view=key-48
                             with handle.lock():set_camera(handle.cam,preview,view)
                         elif key in [ord('H'),ord('h')]:show_guides=not show_guides;region_count=None

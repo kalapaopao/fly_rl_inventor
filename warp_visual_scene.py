@@ -143,6 +143,14 @@ def set_camera(camera,preview,view):
         camera.lookat[:]=preview.q[:3];camera.distance=.85;camera.azimuth=135.;camera.elevation=-18.
     elif view==5:
         camera.lookat[:]=target;camera.distance=2.8;camera.azimuth=125.;camera.elevation=-18.
+    elif view==6:
+        oid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_BODY,'field_outpost')
+        if oid>=0:
+            opos=preview.data.xpos[oid].copy();opos[2]=0.75
+            camera.lookat[:]=opos
+        else:
+            camera.lookat[:]=[-1.415,15.138,0.75]
+        camera.distance=3.0;camera.azimuth=125.;camera.elevation=-18.
     else:
         camera.lookat[:]=(start+target)*.5;camera.lookat[2]=.65
         camera.distance=max(18.,float(np.linalg.norm(start-target))*1.22)

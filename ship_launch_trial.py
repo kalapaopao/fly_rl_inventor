@@ -490,7 +490,7 @@ def run_once(argv=None):
                 elif key==80:show_parameters=not show_parameters
                 elif key==90:show_zones=not show_zones
                 elif key==75:hide_all_hud=not hide_all_hud
-                elif key in (49,50,51,52,53,321,322,323,324,325):
+                elif key in (49,50,51,52,53,54,321,322,323,324,325,326):
                     with viewer.lock():
                         viewer.opt.geomgroup[:2]=1;viewer.opt.geomgroup[2:]=0
                         if key in (49,321):
@@ -509,12 +509,23 @@ def run_once(argv=None):
                             chase_follow=False;vision_overlay=True
                             cid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_CAMERA,'gc4653_front')
                             if cid>=0:viewer.cam.type=mujoco.mjtCamera.mjCAMERA_FIXED;viewer.cam.fixedcamid=cid
-                        else:
+                        elif key in (53,325):
                             # Key 5: Base orbit close-up view (drag mouse to orbit around base & reward zones)
                             chase_follow=False;vision_overlay=False
                             viewer.cam.type=mujoco.mjtCamera.mjCAMERA_FREE
                             viewer.cam.lookat[:]=d.xpos[m.body('field_base').id]+np.array([0.0,0.0,0.75])
                             viewer.cam.distance=2.8;viewer.cam.azimuth=125.0;viewer.cam.elevation=-18.0
+                        else:
+                            # Key 6: Outpost orbit close-up view
+                            chase_follow=False;vision_overlay=False
+                            viewer.cam.type=mujoco.mjtCamera.mjCAMERA_FREE
+                            oid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_BODY,'field_outpost')
+                            if oid>=0:
+                                opos=d.xpos[oid].copy();opos[2]=0.75
+                                viewer.cam.lookat[:]=opos
+                            else:
+                                viewer.cam.lookat[:]=[-1.415,15.138,0.75]
+                            viewer.cam.distance=3.0;viewer.cam.azimuth=125.0;viewer.cam.elevation=-18.0
             now=time.perf_counter()
             if now-last_sync>=1/viewer_hz:
                 # Compute all Python-side telemetry/positions BEFORE acquiring viewer.lock()
@@ -568,6 +579,24 @@ def run_once(argv=None):
                             grn_c=b_pos+np.array([0.0,0.0,0.435])
                             mujoco.mjv_initGeom(viewer.user_scn.geoms[viewer.user_scn.ngeom],mujoco.mjtGeom.mjGEOM_BOX,
                                                 np.array([0.42,0.42,0.435]),grn_c,np.eye(3).flatten(),np.array([0.15,0.92,0.25,0.18],dtype=np.float32))
+                            viewer.user_scn.ngeom+=1
+                        # Matching Z-key reward zones on field_outpost (Blue plate + Red upper fixture + Green lower tower)
+                        oid_z=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_BODY,'field_outpost')
+                        if oid_z>=0 and viewer.user_scn.ngeom+3<=viewer.user_scn.maxgeom:
+                            op_gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'outpost_landing_plate')
+                            if op_gid>=0:
+                                op_sz=np.maximum(m.geom_size[op_gid].copy(),np.array([0.065,0.060,0.018]))
+                                mujoco.mjv_initGeom(viewer.user_scn.geoms[viewer.user_scn.ngeom],mujoco.mjtGeom.mjGEOM_BOX,
+                                                    op_sz,d.geom_xpos[op_gid],d.geom_xmat[op_gid].flatten(),np.array([0.10,0.48,1.0,0.52],dtype=np.float32))
+                                viewer.user_scn.ngeom+=1
+                            o_pos=d.xpos[oid_z]
+                            o_red=o_pos+np.array([-0.2829,-0.09,0.63])
+                            mujoco.mjv_initGeom(viewer.user_scn.geoms[viewer.user_scn.ngeom],mujoco.mjtGeom.mjGEOM_BOX,
+                                                np.array([0.20,0.16,0.16]),o_red,np.eye(3).flatten(),np.array([1.0,0.18,0.18,0.22],dtype=np.float32))
+                            viewer.user_scn.ngeom+=1
+                            o_grn=o_pos+np.array([-0.2829,0.0,-0.107])
+                            mujoco.mjv_initGeom(viewer.user_scn.geoms[viewer.user_scn.ngeom],mujoco.mjtGeom.mjGEOM_BOX,
+                                                np.array([0.26,0.26,0.627]),o_grn,np.eye(3).flatten(),np.array([0.15,0.92,0.25,0.18],dtype=np.float32))
                             viewer.user_scn.ngeom+=1
                     if vision_overlay:
                         # Draw bright yellow 3D lock reticle on green beacon when detected + red marker on top plate
@@ -624,7 +653,7 @@ def run_once(argv=None):
                         texts=[]
                     else:
                         texts=[(font,mujoco.mjtGridPos.mjGRID_TOPLEFT,left_labels,left_values),
-                               (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base\nH lines | P random parameters | Z reward zones | K hide all HUD',
+                               (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base | 6 outpost\nH lines | P random parameters | Z reward zones | K hide all HUD',
                                 'PAUSED: experiment ended' if session.phase=='ENDED' else session.reason)]
                         if vision_overlay:
                             tel_v=controller.telemetry() if controller is not None else {}

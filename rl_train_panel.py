@@ -300,6 +300,26 @@ class RlTrainPanel:
         ttk.Label(grid, text="起始难度(-1=自动):").grid(row=2, column=6, sticky="w", padx=8)
         ttk.Entry(grid, textvariable=self.var_init_cur, width=6).grid(row=2, column=7, sticky="w", padx=4)
 
+        # Row 3: RM2027 Target Mode (Base 24.44m vs Outpost 15.20m) & Scene Config shortcut
+        self._target_mode_map = {
+            "敌方基地顶板 (24.44m, 15.85°)": "base",
+            "前哨站顶板 (15.20m, 10.51°)": "outpost",
+        }
+        self.var_target_mode = tk.StringVar(value="敌方基地顶板 (24.44m, 15.85°)")
+        ttk.Label(grid, text="RM2027 训练目标:").grid(row=3, column=0, sticky="w", padx=4, pady=3)
+        ttk.Combobox(
+            grid,
+            values=list(self._target_mode_map.keys()),
+            textvariable=self.var_target_mode,
+            width=26,
+            state="readonly",
+        ).grid(row=3, column=1, columnspan=3, sticky="w", padx=4)
+        ttk.Button(
+            grid,
+            text="⚙ 打开场景/起飞区参数面板",
+            command=lambda: subprocess.Popen([sys.executable, "-B", str(PROJECT_ROOT / "initialization_editor.py")], cwd=str(PROJECT_ROOT)),
+        ).grid(row=3, column=4, columnspan=4, sticky="w", padx=8)
+
         # 3. Checkpoint & Run controls
         run_frame = ttk.LabelFrame(self.root, text="断点续训与运行控制")
         run_frame.pack(fill="x", **pad)
@@ -722,7 +742,9 @@ class RlTrainPanel:
                 messagebox.showerror("参数无效", "Batch size须整除并行环境数×16的rollout大小。")
                 return
             if is_hier:
-                self._append_log("[Warp 分层 v2] 冻结 Stage 1 过载内环 + 256×256 机载记忆/惯性LOS视觉外环（支持起始难度 1.25 全难度混合直训，周期评估直接考 cur=1.00 满难度）。\n")
+                t_mode = self._target_mode_map.get(self.var_target_mode.get(), "base")
+                cmd += ["--target-mode", t_mode]
+                self._append_log(f"[Warp 分层 v3 | 目标={t_mode}] 冻结 Stage 1 过载内环 + 256×256 机载记忆/惯性LOS视觉外环（RM2027 赛场对齐布局）。\n")
             else:
                 cmd += ["--backend", "warp"]
                 self._append_log("[Warp] 刚体/接触由 MuJoCo Warp 求解；气动、传感器和 PPO 仍为混合链路。周期评估使用同一 Warp 碰撞/rail/DR 环境；不运行旧 CPU 评估。\n")

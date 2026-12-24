@@ -31,6 +31,7 @@ class LauncherPositionRandomizer:
         if not np.all(np.isfinite(values)):
             raise ValueError("sector dimensions must be finite")
         self.inner, self.outer, self.reference, self.angle = values
+        self.center_deg = float(c.get("sector_center_deg", 0.0))
         if not 0 <= self.inner < self.outer or not self.inner <= self.reference <= self.outer:
             raise ValueError("require 0 <= inner < outer and inner <= reference <= outer")
         if not 0 < self.angle <= 360:
@@ -82,7 +83,7 @@ class LauncherPositionRandomizer:
         """Return one continuous-area sample, without mutating the scene."""
         if self.config["enabled"]:
             radius = math.sqrt(self.rng.uniform(self.inner ** 2, self.outer ** 2))
-            theta = math.radians(self.rng.uniform(-self.angle / 2, self.angle / 2))
+            theta = math.radians(self.center_deg + self.rng.uniform(-self.angle / 2, self.angle / 2))
             xy = self.center + radius * (math.cos(theta) * self.front + math.sin(theta) * self.side)
         else:
             xy = self.nominal.copy()

@@ -45,3 +45,27 @@ def collision_xml():
     ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
                   size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
+
+
+def outpost_collision_xml():
+    """Exact tilted scoring plate + lower tower support for field_outpost (identical 27.5 deg fixture)."""
+    c=settings()
+    if not c['enabled']:return ''
+    angle=np.radians(c['pitch_deg']);normal=np.array([0,-np.sin(angle),np.cos(angle)])
+    thickness=c['plate_thickness_m']
+    # Measured from outpost_colors (color_02 green light at [-0.2829,-0.1905,0.6022], top strips at [-0.2829,-0.0944,0.6729])
+    plate_top_center=np.array([-0.2829,-0.0928,0.6789])
+    center=plate_top_center-normal*thickness/2
+    fmt=lambda v:' '.join(map(str,v))
+    holder=ET.Element('holder')
+    ET.SubElement(holder,'geom',name='outpost_landing_plate',type='box',pos=fmt(center),
+                  size=fmt([*c['plate_half_size_m'],thickness/2]),euler=fmt([angle,0,0]),
+                  friction=fmt(c['friction']),condim='4',group='2',rgba='0.2 0.8 0.3 0.5',
+                  contype='1',conaffinity='1')
+    # Conservative lower tower support (z in [-0.734, +0.520] local -> [0.0, 1.254m] world, strictly below landing fixture)
+    ET.SubElement(holder,'geom',name='outpost_lower_support',type='box',pos='-0.2829 0.0 -0.107',
+                  size='0.250 0.250 0.627',group='2',contype='1',conaffinity='1')
+    # Upper head housing around outpost green light (strictly below tilted plate)
+    ET.SubElement(holder,'geom',name='outpost_upper_housing',type='box',pos='-0.2829 -0.090 0.595',
+                  size='0.120 0.100 0.065',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)

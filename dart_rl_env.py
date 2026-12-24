@@ -463,7 +463,8 @@ class DartGlideEnv(gym.Env):
         r_lo, r_hi = float(pos_cfg["inner_radius_m"]), float(pos_cfg["outer_radius_m"])
         radius = r_ref + geom_scale * (float(rng.uniform(r_lo, r_hi)) - r_ref) if pos_cfg["enabled"] else r_ref
         sec_half = 0.5 * float(pos_cfg["sector_angle_deg"])
-        sector_deg = geom_scale * float(rng.uniform(-sec_half, sec_half)) if pos_cfg["enabled"] else 0.0
+        sec_center = float(pos_cfg.get("sector_center_deg", 0.0))
+        sector_deg = sec_center + (geom_scale * float(rng.uniform(-sec_half, sec_half)) if pos_cfg["enabled"] else 0.0)
         h_lo, h_hi = float(pos_cfg["height"]["min_m"]), float(pos_cfg["height"]["max_m"])
         h_mid = 0.5 * (h_lo + h_hi)
         launch_h = h_mid + geom_scale * (float(rng.uniform(h_lo, h_hi)) - h_mid) if pos_cfg["height"]["enabled"] else h_mid

@@ -31,8 +31,8 @@ def chinese_fonts():
 
 
 LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m/s',range_m_s='随机初速度范围 [下限,上限] m/s',stroke_m='有效加速行程 m (用于反推弹射力)',seed='随机种子',display='显示刷新',state_sync_hz='画面同步频率 Hz',panel_hz='面板刷新频率 Hz',
- position='初始位置',enabled='启用',inner_radius_m='内半径 m',outer_radius_m='外半径 m',reference_radius_m='参考半径 m',
- sector_angle_deg='扇区总角度 °',show_region='显示允许区域（编辑器及3D的H辅助线，非碰撞）',height='发射参考高度',min_m='最低高度 m',max_m='最高高度 m',
+ position='起飞位置区域（以敌方基地为圆心）',enabled='启用位置随机化',inner_radius_m='最近发射距离 m（离基地）',outer_radius_m='最远发射距离 m（离基地）',reference_radius_m='标称发射距离 m（实场24.443）',
+ sector_center_deg='发射区方位角 °（左上角-15.85）',sector_angle_deg='发射区左右宽度 °（泛化角）',show_region='按H键显示发射区与赛场框',height='发射滑轨参考高度',min_m='最低高度 m',max_m='最高高度 m',
  attitude='初始姿态',randomize_on_start='初始化时随机采样',reference='朝向基准',pitch='俯仰 Pitch',yaw='偏航 Yaw',
  center_deg='基准角度 °',half_range_deg='正负偏移上限 °',weather='天气环境',randomization_enabled='随机化开关',
  temperature_C='温度 ℃',relative_humidity_pct='相对湿度 %',pressure_Pa='气压 Pa',value='固定值',range='随机范围 [下限,上限]',
@@ -48,7 +48,10 @@ LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m
  launch_tip_off='弹射离架初始角速度冲击',initial_roll_deg='初始装填滚转角 °',pitch_rate_deg_s='俯仰初角速度 °/s',yaw_rate_deg_s='偏航初角速度 °/s',roll_rate_deg_s='滚转初角速度 °/s',
  gust_pulse='短时阵风脉冲',peak_speed_m_s='阵风峰值风速 m/s',start_s_range='阵风开始时间范围 s',duration_s_range='阵风持续时长范围 s',
  perception_and_contact='视觉退化与停机板摩擦随机化',camera_pitch_offset_deg='相机安装俯仰微偏 °',camera_yaw_offset_deg='相机安装偏航微偏 °',vision_pixel_jitter_px='检测像素抖动 px',vision_dropout_prob='视觉随机漏检率',landing_plate_friction='停机板摩擦系数',
- vision_stress_dr='真机1/3视觉压力随机化（GRU训练）',normal_ratio='正常视觉局占比',heavy_drop_ratio='高随机丢帧局占比',mid_third_cutoff_ratio='中段1/3后末段盲飞占比',late_open_ratio='晚开眼末段1/3视觉占比',heavy_drop_prob_range='高随机丢帧概率范围',mid_cutoff_t_air_s_range='末段断灯盲飞开始时刻范围 s',late_open_t_air_s_range='晚开眼首次见灯时刻范围 s')
+ vision_stress_dr='真机1/3视觉压力随机化（GRU训练）',normal_ratio='正常视觉局占比',heavy_drop_ratio='高随机丢帧局占比',mid_third_cutoff_ratio='中段1/3后末段盲飞占比',late_open_ratio='晚开眼末段1/3视觉占比',heavy_drop_prob_range='高随机丢帧概率范围',mid_cutoff_t_air_s_range='末段断灯盲飞开始时刻范围 s',late_open_t_air_s_range='晚开眼首次见灯时刻范围 s',
+ distance_matched='距离自适应初速',ref_radius_m='标定基准半径 m',ref_speed_m_s='标定基准初速 m/s',slope_m_s_per_m='初速距离斜率 (m/s)/m',scatter_m_s='初速随机散布 ±m/s',
+ servo_link='舵机与串口链路参数',angle_limit_deg='舵角限幅 °',servo_rate_deg_s='舵机转速 °/s',servo_lag_ms='舵机一阶滞后 ms',link_delay_ms='串口延迟 ms',link_jitter_ms='串口抖动 ms',corrupt_probability='误码丢包率',watchdog_ms='失联看门狗 ms',imu_delay_ms='IMU上行延迟 ms',
+ launch_rail='0.5m 发射滑轨机构',invert_ship_180='飞船倒挂180°发射',rail_length_m='滑轨长度 m',slider_mass_kg='滑块质量 kg',rail_friction_mu='滑轨摩擦系数',hook_pos_body_m='挂钩机体系坐标 m',hook_tip_off_gain='离轨抬头扰动增益')
 
 
 def validate(c):
@@ -75,31 +78,52 @@ class Editor:
         self.ui_font=(family,10)
         for name in ('TkDefaultFont','TkTextFont','TkMenuFont','TkHeadingFont','TkCaptionFont'):
             tkfont.nametofont(name).configure(family=family,size=10)
-        root.option_add('*Font',self.ui_font);ttk.Style(root).configure('.',font=self.ui_font)
+        root.option_add('*Font',self.ui_font)
+        style=ttk.Style(root);style.configure('.',font=self.ui_font)
+        style.configure('Treeview',rowheight=26,font=self.ui_font,background='#ffffff',fieldbackground='#ffffff')
+        style.configure('Treeview.Heading',font=(family,10,'bold'))
         self.root=root;self.config=settings();self.paths={}
-        root.title('Warp 环境参数管理（初始化 / 天气 / DR与传感器）');root.geometry('1150x760')
+        root.title('RM2027 仿真场景与参数管理面板');root.geometry('1180x780')
         bar=ttk.Frame(root);bar.pack(fill='x',padx=10,pady=8)
-        ttk.Button(bar,text='校验并刷新预览',command=self.preview).pack(side='left')
-        ttk.Button(bar,text='保存到统一配置（自动备份）',command=self.save).pack(side='left',padx=8)
-        ttk.Button(bar,text='重新读取文件',command=self.reload).pack(side='left')
-        ttk.Label(root,text='三个参数组：初始化、天气、DR/传感器；双击按JSON编辑。保存后重启Warp预览/训练生效；通讯面板仅热改预览。').pack(anchor='w',padx=10)
+        ttk.Button(bar,text='✓ 校验并刷新',command=self.preview).pack(side='left')
+        ttk.Button(bar,text='💾 保存配置(自动备份)',command=self.save).pack(side='left',padx=6)
+        ttk.Button(bar,text='↻ 重新读取',command=self.reload).pack(side='left',padx=(0,14))
+        ttk.Label(bar,text='RM2027 一键目标预设：').pack(side='left')
+        ttk.Button(bar,text='🎯 敌方基地 (24.44m)',command=lambda:self.apply_target_preset('base')).pack(side='left',padx=4)
+        ttk.Button(bar,text='🎯 前哨站 (15.20m)',command=lambda:self.apply_target_preset('outpost')).pack(side='left',padx=4)
+        ttk.Label(root,text='双击任意参数行即可修改；斑马纹高亮防看串行。保存后重启 3D 预览或训练生效。',foreground='#445566').pack(anchor='w',padx=12)
         pane=ttk.Panedwindow(root,orient='horizontal');pane.pack(fill='both',expand=True,padx=10,pady=8)
-        left=ttk.Frame(pane);right=ttk.Frame(pane);pane.add(left,weight=3);pane.add(right,weight=2)
-        self.tree=ttk.Treeview(left,columns=('value',));self.tree.heading('#0',text='参数路径 / 选项');self.tree.heading('value',text='当前定值 / 范围')
-        self.tree.column('#0',width=270);self.tree.column('value',width=210)
+        left=ttk.Frame(pane);right=ttk.Frame(pane);pane.add(left,weight=1);pane.add(right,weight=1)
+        self.tree=ttk.Treeview(left,columns=('value',));self.tree.heading('#0',text='参数名称',anchor='w');self.tree.heading('value',text='当前值 / 范围',anchor='w')
+        self.tree.column('#0',width=275,minwidth=200,stretch=False);self.tree.column('value',width=210,minwidth=140,stretch=True)
+        self.tree.tag_configure('section',background='#e6eef8',foreground='#123456',font=(family,10,'bold'))
+        self.tree.tag_configure('even',background='#ffffff')
+        self.tree.tag_configure('odd',background='#f3f6fa')
         scroll=ttk.Scrollbar(left,command=self.tree.yview);self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y');self.tree.pack(fill='both',expand=True);self.tree.bind('<Double-1>',self.edit)
-        self.canvas=tk.Canvas(right,bg='#f2f4f6',height=420);self.canvas.pack(fill='both',expand=True)
-        self.description=tk.StringVar();ttk.Label(right,textvariable=self.description,wraplength=410,justify='left').pack(fill='x',pady=10)
+        self.canvas=tk.Canvas(right,bg='#22262c',height=440);self.canvas.pack(fill='both',expand=True)
+        self.description=tk.StringVar();ttk.Label(right,textvariable=self.description,wraplength=460,justify='left').pack(fill='x',pady=10)
         self.fill();root.after(150,self.preview)
+
+    def apply_target_preset(self,mode):
+        ls=self.config['launch_speed']
+        if mode=='outpost':
+            ls['ref_speed_m_s']=14.1;ls['value_m_s']=14.1;ls['range_m_s']=[13.4,14.8]
+        else:
+            ls['ref_speed_m_s']=18.3;ls['value_m_s']=18.3;ls['range_m_s']=[17.5,19.1]
+        self.fill();self.preview()
 
     def fill(self):
         self.tree.delete(*self.tree.get_children());self.paths={}
+        row_idx=[0]
         def walk(value,parent='',path=()):
             for k,v in value.items():
                 if k=='guide':continue
-                item=self.tree.insert(parent,'end',text=LABELS.get(k,k),values=('' if isinstance(v,dict) else json.dumps(v,ensure_ascii=False),),open=len(path)<1)
-                if isinstance(v,dict):walk(v,item,path+(k,))
+                is_sec=isinstance(v,dict)
+                tag='section' if (is_sec and len(path)==0) else ('even' if row_idx[0]%2==0 else 'odd')
+                row_idx[0]+=1
+                item=self.tree.insert(parent,'end',text=LABELS.get(k,k),values=('' if is_sec else json.dumps(v,ensure_ascii=False),),open=(len(path)<1 and k in ('position','launch_speed','attitude')),tags=(tag,))
+                if is_sec:walk(v,item,path+(k,))
                 else:self.paths[item]=path+(k,)
         walk(self.config)
 
@@ -122,15 +146,31 @@ class Editor:
     def preview(self):
         try:
             validate(self.config);p=self.config['position'];a=self.config['attitude'];w=self.config['weather'];c=self.canvas;c.delete('all')
-            width=max(c.winfo_width(),350);height=max(c.winfo_height(),350);scale=min(width*.43,height*.65)/p['outer_radius_m'];cx=width/2;cy=60
-            def point(r,angle):return cx+r*scale*math.sin(angle),cy+r*scale*math.cos(angle)
-            half=math.radians(p['sector_angle_deg']/2);angles=[-half+2*half*i/100 for i in range(101)]
-            points=[point(p['outer_radius_m'],t) for t in angles]+[point(p['inner_radius_m'],t) for t in reversed(angles)]
-            if p['show_region']:c.create_polygon(*[v for xy in points for v in xy],fill='#c7ded6',outline='#16765e',width=2)
-            c.create_oval(cx-7,cy-7,cx+7,cy+7,fill='#189a39');c.create_text(cx,cy-24,text='固定基地中心；下方为基地正面',font=self.ui_font)
-            c.create_text(cx,cy+p['outer_radius_m']*scale+25,text=f"{p['inner_radius_m']:g}~{p['outer_radius_m']:g} m / 总扇区 {p['sector_angle_deg']:g}°",font=self.ui_font)
+            width=max(c.winfo_width(),420);height=max(c.winfo_height(),360)
+            # Map RM2027 28m x 15m field (Y in [-2.075, 25.925], X in [-7.5, 7.5]) onto canvas
+            scale=min((width-60)/16.0,(height-70)/29.0);ox=width/2;oy=36
+            def w2c(wx,wy):return ox+wx*scale,oy+(25.925-wy)*scale
+            # 28m x 15m field rectangle + centerlines
+            x0,y0=w2c(-7.5,25.925);x1,y1=w2c(7.5,-2.075)
+            c.create_rectangle(x0,y0,x1,y1,outline='#8899aa',width=2)
+            c.create_line(*w2c(-7.5,11.925),*w2c(7.5,11.925),fill='#444c56',dash=(4,4))
+            c.create_line(*w2c(0.0,25.925),*w2c(0.0,-2.075),fill='#444c56',dash=(4,4))
+            # Launch sector polygon around Base(0, 23.514)
+            half=math.radians(p['sector_angle_deg']/2);c_ang=math.radians(p.get('sector_center_deg',0.0))
+            angles=[c_ang-half+2*half*i/60 for i in range(61)]
+            def sec_pt(r,t):return w2c(r*math.sin(t),23.514-r*math.cos(t))
+            pts=[sec_pt(p['outer_radius_m'],t) for t in angles]+[sec_pt(p['inner_radius_m'],t) for t in reversed(angles)]
+            if p['show_region']:c.create_polygon(*[v for xy in pts for v in xy],fill='#2d5a4c',outline='#38d39f',width=2)
+            # Sightlines & markers: Launcher(-6.674,0), Outpost(-3.900,14.949), Base(0,23.514)
+            lx,ly=w2c(-6.674,0.0);oxp,oyp=w2c(-3.900,14.949);bx,by=w2c(0.0,23.514)
+            c.create_line(lx,ly,bx,by,fill='#22ee55',width=2)
+            c.create_line(lx,ly,oxp,oyp,fill='#ffdd22',width=2)
+            c.create_oval(bx-6,by-6,bx+6,by+6,fill='#22ee55',outline='white');c.create_text(bx+34,by,text='基地',fill='#22ee55',font=self.ui_font)
+            c.create_oval(oxp-6,oyp-6,oxp+6,oyp+6,fill='#ffdd22',outline='white');c.create_text(oxp-32,oyp,text='前哨',fill='#ffdd22',font=self.ui_font)
+            c.create_oval(lx-5,ly-5,lx+5,ly+5,fill='#ffffff',outline='#000000')
+            c.create_text(width/2,height-16,text=f"RM2027 28m×15m | 扇区中心 {p.get('sector_center_deg',0.0):g}° | 宽 {p['sector_angle_deg']:g}° | 半径 {p['inner_radius_m']:g}~{p['outer_radius_m']:g}m",fill='#d0d8e0',font=self.ui_font)
             pitch=a['pitch'];yaw=a['yaw'];h=p['height']
-            self.description.set(f"区域示意（连续二维范围）\n初速度：{self.config['launch_speed']['range_m_s'] if self.config['launch_speed']['randomization_enabled'] else self.config['launch_speed']['value_m_s']} m/s\n高度参考点：{h['min_m']:g}~{h['max_m']:g} m\nPitch：{pitch['center_deg']-pitch['half_range_deg']:g}~{pitch['center_deg']+pitch['half_range_deg']:g}°\nYaw相对绿灯水平基准：{yaw['center_deg']-yaw['half_range_deg']:g}~{yaw['center_deg']+yaw['half_range_deg']:g}°\n温度：{w['temperature_C']['range']} ℃\n湿度：{w['relative_humidity_pct']['range']} %\n绿色区域为配置边界，不代表采样点或预测落点。关闭随机开关后使用现有程序固定值规则。")
+            self.description.set(f"当前初速：{self.config['launch_speed']['range_m_s'] if self.config['launch_speed']['randomization_enabled'] else self.config['launch_speed']['value_m_s']} m/s | 高度：{h['min_m']:g}~{h['max_m']:g} m\nPitch：{pitch['center_deg']-pitch['half_range_deg']:g}~{pitch['center_deg']+pitch['half_range_deg']:g}° | Yaw：{yaw['center_deg']-yaw['half_range_deg']:g}~{yaw['center_deg']+yaw['half_range_deg']:g}° | 温度：{w['temperature_C']['range']} ℃")
         except Exception as e:self.description.set('草稿尚未通过校验：'+str(e))
 
     def save(self):
