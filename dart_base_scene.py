@@ -313,6 +313,20 @@ def field_assets():
         path = os.path.join(FIELD_MESH_DIR, spec["file"]).replace(os.sep, "/")
         if os.path.isfile(path):
             lines.append(f'<mesh name="{name}" file="{path}" scale="0.001 0.001 0.001"/>')
+        if name == "field_base" and os.path.isfile(os.path.join(FIELD_MESH_DIR, "base_153409_split", "slider_colors.json")):
+            split_dir = os.path.join(FIELD_MESH_DIR, "base_153409_split")
+            for sub_tag, jname in (("static", "static_colors.json"), ("slider", "slider_colors.json")):
+                with open(os.path.join(split_dir, jname), encoding="utf-8") as sf:
+                    sgroups = json.load(sf)
+                for index, group in enumerate(sgroups):
+                    color_path = os.path.join(split_dir, group["file"]).replace(os.sep, "/")
+                    lines.append(f'<mesh name="{name}_{sub_tag}_color_{index}" file="{color_path}" '
+                                 'scale="0.001 0.001 0.001" inertia="shell"/>')
+                    if 'emission' in group:
+                        rgba = ' '.join(map(str, group['rgba']))
+                        lines.append(f'<material name="{name}_{sub_tag}_color_{index}_mat" rgba="{rgba}" '
+                                     f'emission="{group["emission"]}" specular="0"/>')
+            continue
         for index, group in enumerate(load_color_groups(spec)):
             color_path = os.path.join(FIELD_MESH_DIR, spec["colors"], group["file"]).replace(os.sep, "/")
             lines.append(f'<mesh name="{name}_color_{index}" file="{color_path}" '
@@ -419,28 +433,63 @@ def field_installations_block():
             half = rotated_half_extents(path, eul)
             size_x, size_y, size_z = half
 
+        use_base_slider = (
+            name == 'field_base'
+            and spec['file'] == 'field_base_153409.stl'
+            and os.path.isfile(os.path.join(FIELD_MESH_DIR, "base_153409_split", "slider_colors.json"))
+        )
         proxy = ""
-        if name == 'field_base' and spec['file'] == 'field_base_153409.stl':
+        if use_base_slider:
+            from landing_collision import base_static_collision_xml, base_slider_collision_xml
+            proxy = base_static_collision_xml()
+            slider_proxy = base_slider_collision_xml()
+        elif name == 'field_base' and spec['file'] == 'field_base_153409.stl':
             from landing_collision import collision_xml
             proxy = collision_xml()
+            slider_proxy = ""
         elif name == 'field_outpost' and spec.get("collision", True):
             from landing_collision import outpost_collision_xml
             proxy = outpost_collision_xml()
+            slider_proxy = ""
         elif spec.get("collision", True):
             points = rotated_points(path, eul or (0.0, 0.0, 0.0))
             proxy_center = (points.min(axis=0) + points.max(axis=0)) / 2.0
             proxy = (f'\n      <geom name="{name}_proxy" type="box" '
                      f'size="{size_x:.4f} {size_y:.4f} {size_z:.4f}" '
                      f'pos="{fmt3(proxy_center)}" material="base_mat" group="2"/>')
+            slider_proxy = ""
+        else:
+            slider_proxy = ""
 
         color_geoms = []
-        groups = load_color_groups(spec)
-        for index, group in enumerate(groups):
-            rgba = " ".join(str(value) for value in group["rgba"])
-            material_attr = f' material="{name}_color_{index}_mat"' if 'emission' in group else ''
-            color_geoms.append(f'<geom name="{name}_color_{index}" type="mesh" '
-                               f'mesh="{name}_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
-                               'contype="0" conaffinity="0" group="1"/>')
+        slider_color_geoms = []
+        if use_base_slider:
+            split_dir = os.path.join(FIELD_MESH_DIR, "base_153409_split")
+            with open(os.path.join(split_dir, "static_colors.json"), encoding="utf-8") as sf:
+                st_groups = json.load(sf)
+            with open(os.path.join(split_dir, "slider_colors.json"), encoding="utf-8") as sf:
+                sl_groups = json.load(sf)
+            for index, group in enumerate(st_groups):
+                rgba = " ".join(str(value) for value in group["rgba"])
+                material_attr = f' material="{name}_static_color_{index}_mat"' if 'emission' in group else ''
+                color_geoms.append(f'<geom name="{name}_static_color_{index}" type="mesh" '
+                                   f'mesh="{name}_static_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                   'contype="0" conaffinity="0" group="1"/>')
+            for index, group in enumerate(sl_groups):
+                rgba = " ".join(str(value) for value in group["rgba"])
+                material_attr = f' material="{name}_slider_color_{index}_mat"' if 'emission' in group else ''
+                slider_color_geoms.append(f'<geom name="{name}_slider_color_{index}" type="mesh" '
+                                          f'mesh="{name}_slider_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                          'contype="0" conaffinity="0" group="1"/>')
+            groups = st_groups
+        else:
+            groups = load_color_groups(spec)
+            for index, group in enumerate(groups):
+                rgba = " ".join(str(value) for value in group["rgba"])
+                material_attr = f' material="{name}_color_{index}_mat"' if 'emission' in group else ''
+                color_geoms.append(f'<geom name="{name}_color_{index}" type="mesh" '
+                                   f'mesh="{name}_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                   'contype="0" conaffinity="0" group="1"/>')
         visual_material = "" if groups else f' material="{spec["material"]}"'
         visibility = ' rgba="0 0 0 0"' if groups else ""
         from base_light import lens_xml
@@ -452,13 +501,26 @@ def field_installations_block():
                 'pos="-0.283 0.0 -0.535" rgba="0.16 0.16 0.17 1" contype="0" conaffinity="0" group="1"/>'
                 '\n      <site name="outpost_green_light" pos="-0.283 -0.193 0.603" size="0.02" rgba="0 1 0 0"/>'
             )
+        slider_body = ""
+        rail_bridge = ""
+        if use_base_slider:
+            rail_bridge = (
+                '\n      <geom name="field_base_rail_bridge" type="box" pos="0 -0.038 1.023" '
+                'size="0.140 0.068 0.055" rgba="0.20 0.20 0.21 1" contype="0" conaffinity="0" group="1"/>'
+            )
+            slider_body = f"""
+    <body name="field_base_slider" mocap="true" {pos_attr}>{slider_proxy}
+      {chr(10).join(slider_color_geoms)}
+      {lens}
+    </body>"""
+            lens = ""
         blocks.append(f"""<body name="{name}" {pos_attr}>
       <geom name="{name}_mesh" type="mesh" mesh="{name}"{euler_attr}
             {visual_material}{visibility} contype="0" conaffinity="0" group="1"/>{proxy}
       {chr(10).join(color_geoms)}
-      {lens}{outpost_extras}
+      {lens}{rail_bridge}{outpost_extras}
       {('<site name="field_base_front" pos="0 -0.1 0" size="0.001" rgba="0 0 0 0"/>') if name == 'field_base' and 'front_axis' in spec else ''}
-    </body>""")
+    </body>{slider_body}""")
 
     # the aim marker rides on the base installation
     tx, ty, tz = TARGET_CENTER

@@ -135,7 +135,7 @@ def main(argv=None):
     preview=WarpPreview(a)
     print('PHYSICS=MuJoCo Warp CUDA; rendering=kinematic mirror; CPU integration=disabled; no training.',flush=True)
     print('VISUAL=original full CAD' if not a.collision_view else 'VISUAL=explicit collision diagnostic',flush=True)
-    print('SPACE launch/pause; R replay; N next seed; 1 overview / 2 follow / 3 front (0 deg) / 4 vision (0 deg) / 5 base / 6 outpost. H guides; P parameters; Z zones; TAB native sidebars.',flush=True)
+    print('SPACE launch/pause; R replay; N next seed; 1 overview / 2 follow / 3 front (0 deg) / 4 vision (0 deg) / 5 base / 6 outpost. H guides; P parameters; Z zones; B base move (0.93m/s, +-28cm); TAB native sidebars.',flush=True)
     try:
         if a.headless:
             for _ in range(math.ceil(a.seconds/.02)+3):
@@ -146,6 +146,16 @@ def main(argv=None):
             from mujoco import viewer
             keys=queue.SimpleQueue();running=a.auto_launch;view=1
             show_guides=False;show_parameters=False;show_zones=False;region_count=None;last_hud=0.
+            slider_bid=mujoco.mj_name2id(preview.model,mujoco.mjtObj.mjOBJ_BODY,'field_base_slider')
+            slider_mid=int(preview.model.body_mocapid[slider_bid]) if slider_bid>=0 else -1
+            slider_x0=float(preview.model.body_pos[slider_bid,0]) if slider_bid>=0 else 0.0
+            bs_cfg=preview.env.rand_cfg.get('base_slider',{})
+            base_slider_moving=False;slider_x=0.0;slider_dir=1.0;slider_speed=float(bs_cfg.get('speed_m_s',0.465));slider_limit=float(bs_cfg.get('limit_m',0.28))
+            last_slider_t=time.perf_counter()
+            base_green_x0=float(preview.env.green_world[0].item()) if hasattr(preview.env,'green_world') else 0.0
+            base_plate_x0=float(preview.env.landing_target_world[0].item()) if hasattr(preview.env,'landing_target_world') else 0.0
+            base_target_x0=float(preview.env.target_world[0].item()) if hasattr(preview.env,'target_world') else 0.0
+            is_base_target=(getattr(preview.env,'target_mode','base')=='base')
             next_physics=time.perf_counter()
             display_hz=float(preview.env.rand_cfg["display"]["state_sync_hz"])
             with passive_display(preview.model,preview.data,key_callback=keys.put) as handle:
@@ -173,11 +183,32 @@ def main(argv=None):
                         elif key in [ord('H'),ord('h')]:show_guides=not show_guides;region_count=None
                         elif key in [ord('P'),ord('p')]:show_parameters=not show_parameters
                         elif key in [ord('Z'),ord('z')]:show_zones=not show_zones
+                        elif key in [ord('B'),ord('b')]:
+                            base_slider_moving=not base_slider_moving
+                            last_slider_t=time.perf_counter()
+                            print(f'[BASE SLIDER] {"ON" if base_slider_moving else "PAUSED"} (x={slider_x*100:+.1f}cm, v={slider_speed:.2f}m/s, range=±{slider_limit*100:.0f}cm)',flush=True)
                         elif key==258:
                             with handle.lock():
                                 native=native_simulator(handle)
                                 if native is not None:
                                     native.ui0_enable=not native.ui0_enable;native.ui1_enable=native.ui0_enable
+                    if base_slider_moving and slider_bid>=0:
+                        dt_s=min(0.05,max(0.0,start-last_slider_t))
+                        last_slider_t=start
+                        slider_x+=slider_dir*slider_speed*dt_s
+                        if slider_x>=slider_limit:slider_x=slider_limit;slider_dir=-1.0
+                        elif slider_x<=-slider_limit:slider_x=-slider_limit;slider_dir=1.0
+                        if slider_mid>=0:
+                            preview.data.mocap_pos[slider_mid,0]=slider_x0+slider_x
+                        else:
+                            preview.model.body_pos[slider_bid,0]=slider_x0+slider_x
+                        mujoco.mj_forward(preview.model,preview.data)
+                        if is_base_target:
+                            preview.env.green_world[0]=base_green_x0+slider_x
+                            preview.env.landing_target_world[0]=base_plate_x0+slider_x
+                            preview.env.target_world[0]=base_target_x0+slider_x
+                    else:
+                        last_slider_t=start
                     # At most 1 Warp physics step per render frame so B=1 never stalls the UI (eliminates 6x catch-up freeze)
                     if running and start>=next_physics:
                         preview.step()

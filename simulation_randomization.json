@@ -5,6 +5,10 @@
     "state_sync_hz": 30.0,
     "panel_hz": 10.0
   },
+  "base_slider": {
+    "speed_m_s": 0.465,
+    "limit_m": 0.28
+  },
   "landing_zone": {
     "guide": "最高优先级目标落点D形散布区：只需修改 radius_m，正面平切自动按 2/3 等比例缩放，并自动联动发射架偏航/俯仰/初速散布。",
     "radius_m": 1.5,
@@ -149,13 +153,13 @@
     "randomization_enabled": true,
     "distance_matched": true,
     "ref_radius_m": 24.443,
-    "ref_speed_m_s": 18.3,
+    "ref_speed_m_s": 18.8,
     "slope_m_s_per_m": 0.485,
-    "scatter_m_s": 0.35,
-    "value_m_s": 18.3,
+    "scatter_m_s": 0.22,
+    "value_m_s": 18.8,
     "range_m_s": [
-      17.3,
-      19.3
+      18.18,
+      19.42
     ],
     "stroke_m": 0.5
   },

@@ -52,6 +52,7 @@ LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m
  distance_matched='距离自适应初速',ref_radius_m='标定基准半径 m',ref_speed_m_s='标定基准初速 m/s',slope_m_s_per_m='初速距离斜率 (m/s)/m',scatter_m_s='初速随机散布 ±m/s',
  servo_link='舵机与串口链路参数',angle_limit_deg='舵角限幅 °',servo_rate_deg_s='舵机转速 °/s',servo_lag_ms='舵机一阶滞后 ms',link_delay_ms='串口延迟 ms',link_jitter_ms='串口抖动 ms',corrupt_probability='误码丢包率',watchdog_ms='失联看门狗 ms',imu_delay_ms='IMU上行延迟 ms',
  launch_rail='0.5m 发射滑轨机构',invert_ship_180='飞船倒挂180°发射',rail_length_m='滑轨长度 m',slider_mass_kg='滑块质量 kg',rail_friction_mu='滑轨摩擦系数',hook_pos_body_m='挂钩机体系坐标 m',hook_tip_off_gain='离轨抬头扰动增益',
+ base_slider='基地顶部滑块移动（B键开关）',speed_m_s='往返移动速度 m/s（默认0.465，极限0.93）',limit_m='单侧最大行程 m（规则±0.28）',
  landing_zone='🎯 目标落点D形散布区（最高优先级）',radius_m='落点散布区半径 R (m)',front_flat_ratio='正面平切比例（默认2/3=1.0m）',auto_link_launch_params='改半径时自动联动朝向与初速散布')
 
 
@@ -127,21 +128,21 @@ class Editor:
             self.config['attitude']['yaw']['half_range_deg']=round(max(0.3,min(5.0,2.0*ratio)),2)
             self.config['attitude']['pitch']['half_range_deg']=round(max(0.3,min(4.0,1.5*ratio)),2)
             ls=self.config['launch_speed']
-            sc=round(max(0.05,min(1.0,0.35*ratio)),3)
+            sc=round(max(0.05,min(0.6,0.22*ratio)),3)
             ls['scatter_m_s']=sc
-            v_ref=float(ls.get('ref_speed_m_s',ls.get('value_m_s',18.3)))
+            v_ref=float(ls.get('ref_speed_m_s',ls.get('value_m_s',18.8)))
             half_span=max(0.5,round(2.8*sc,2))
             ls['range_m_s']=[round(v_ref-half_span,2),round(v_ref+half_span,2)]
         self.fill();self.preview()
 
     def apply_target_preset(self,mode):
         ls=self.config['launch_speed']
-        sc=float(ls.get('scatter_m_s',0.35))
+        sc=float(ls.get('scatter_m_s',0.22))
         half_span=max(0.5,round(2.8*sc,2))
         if mode=='outpost':
-            ls['ref_speed_m_s']=14.1;ls['value_m_s']=14.1;ls['range_m_s']=[round(14.1-half_span,2),round(14.1+half_span,2)]
+            ls['ref_speed_m_s']=14.35;ls['value_m_s']=14.35;ls['range_m_s']=[round(14.35-half_span,2),round(14.35+half_span,2)]
         else:
-            ls['ref_speed_m_s']=18.3;ls['value_m_s']=18.3;ls['range_m_s']=[round(18.3-half_span,2),round(18.3+half_span,2)]
+            ls['ref_speed_m_s']=18.8;ls['value_m_s']=18.8;ls['range_m_s']=[round(18.8-half_span,2),round(18.8+half_span,2)]
         self.fill();self.preview()
 
     def fill(self):

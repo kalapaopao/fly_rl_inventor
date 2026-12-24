@@ -77,9 +77,11 @@ def evaluate_outer(
     )
     if target_mode == "outpost":
         ls = env.env.rand_cfg["launch_speed"]
-        ls["ref_speed_m_s"] = 14.1
-        ls["value_m_s"] = 14.1
-        ls["range_m_s"] = [13.4, 14.8]
+        ls["ref_speed_m_s"] = 14.35
+        ls["value_m_s"] = 14.35
+        sc = float(ls.get("scatter_m_s", 0.22)) * 0.85
+        ls["scatter_m_s"] = round(sc, 3)
+        ls["range_m_s"] = [round(14.35 - 2.8 * sc, 2), round(14.35 + 2.8 * sc, 2)]
     obs = env.reset_all()
     done_once = np.zeros(n, dtype=bool)
     codes = np.zeros(n, dtype=int)

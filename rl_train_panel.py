@@ -165,10 +165,16 @@ def scan_checkpoints() -> list[tuple[str, str]]:
     for d in dirs:
         step_txt = "?"
         rew_txt = "--"
+        tgt_tag = ""
         st_path = d / "train_state.json"
         if st_path.exists():
             try:
                 st = json.loads(st_path.read_text(encoding="utf-8"))
+                tm = str(st.get("target_mode", "")).lower()
+                if tm == "outpost":
+                    tgt_tag = "[前哨] "
+                elif tm == "base":
+                    tgt_tag = "[基地] "
                 step_txt = f"{int(st.get('num_timesteps', 0)):,}步"
                 best = st.get("best_eval_metrics")
                 last = st.get("last_eval")
@@ -185,7 +191,7 @@ def scan_checkpoints() -> list[tuple[str, str]]:
                                f"CEP {last.get('median_min_dist_m', 0):.2f}m")
             except Exception:
                 pass
-        items.append((f"{d.name}  ({step_txt} | {rew_txt})", str(d)))
+        items.append((f"{tgt_tag}{d.name}  ({step_txt} | {rew_txt})", str(d)))
     return items
 
 
@@ -331,6 +337,8 @@ class RlTrainPanel:
         self.cb_resume.pack(side="left", padx=6, fill="x", expand=True)
         self.cb_resume.bind("<<ComboboxSelected>>", lambda _e: self._load_selected_history())
         ttk.Button(row_ckpt, text="刷新列表", command=self.refresh_checkpoints).pack(side="left", padx=4)
+        ttk.Button(row_ckpt, text="🎯 切基地曲线", command=lambda: self.switch_latest_target("base")).pack(side="left", padx=2)
+        ttk.Button(row_ckpt, text="🎯 切前哨曲线", command=lambda: self.switch_latest_target("outpost")).pack(side="left", padx=2)
 
         row_btn = ttk.Frame(run_frame)
         row_btn.pack(fill="x", padx=8, pady=(2, 6))
@@ -420,6 +428,18 @@ class RlTrainPanel:
             )
         else:
             self._append_log(f"[面板] 已切换 [{self.var_engine.get()}] {p['label']} (n_envs={self.var_n_envs.get()}, batch={p['batch_size']}, save_freq={p['save_freq']:,})\n")
+
+    def switch_latest_target(self, target_mode: str):
+        """One-click switch to the latest Base or Outpost specialist run & load its curves."""
+        self.refresh_checkpoints()
+        want_tag = "[前哨]" if target_mode == "outpost" else "[基地]"
+        want_kw = "outpost" if target_mode == "outpost" else "base"
+        for label, path in self._ckpt_map.items():
+            if path and (want_tag in label or want_kw in Path(path).name.lower()):
+                self.var_resume.set(label)
+                self._load_selected_history()
+                return
+        messagebox.showinfo("未找到对应模型", f"暂未找到 {want_tag} 训练目录（如正在跑 Phase A Teacher，请稍后刷新）。")
 
     def refresh_checkpoints(self):
         items = scan_checkpoints()
@@ -846,10 +866,18 @@ class RlTrainPanel:
         tag = "best" if ((run_path / "best_model.zip").exists() or (run_path / "best_outer_loop.pt").exists()) else "latest"
         # Use single OpenGL context (--no-front-preview) + 1 CPU thread to prevent WSLg D3D12
         # deadlocks and OpenMP thread contention while 12 training workers are active.
+        t_mode = "outpost" if "outpost" in run_path.name.lower() else "base"
+        st_file = run_path / "train_state.json"
+        if st_file.exists():
+            try:
+                t_mode = str(json.loads(st_file.read_text(encoding="utf-8")).get("target_mode", t_mode)).lower()
+            except Exception:
+                pass
         cmd = [
             sys.executable, "-B", "-u", str(PROJECT_ROOT / "ship_launch_trial.py"),
             "--viewer", "--no-front-preview",
             "--rl-model", str(run_path), "--rl-tag", tag,
+            "--target-mode", t_mode,
         ]
         if not self.var_use_rail.get():
             cmd.append("--no-rail")

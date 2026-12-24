@@ -47,6 +47,38 @@ def collision_xml():
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
 
 
+def base_static_collision_xml():
+    """Static lower support + left/right horizontal crossbar arms of field_base."""
+    c=settings()
+    if not c['enabled']:return ''
+    holder=ET.Element('holder')
+    top=c['lower_body_top_m']
+    ET.SubElement(holder,'geom',name='base_lower_support',type='box',pos=f'0 0 {top/2}',
+                  size=f'0.38 0.38 {top/2}',group='2',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
+
+
+def base_slider_collision_xml():
+    """Moving dart-detection module (tilted landing plate + upper head housing) on field_base_slider."""
+    c=settings()
+    if not c['enabled']:return ''
+    angle=np.radians(c['pitch_deg']);normal=np.array([0,-np.sin(angle),np.cos(angle)])
+    thickness=c['plate_thickness_m'];center=np.array(c['plate_top_center_m'])-normal*thickness/2
+    fmt=lambda v:' '.join(map(str,v))
+    holder=ET.Element('holder')
+    ET.SubElement(holder,'geom',name='base_landing_plate',type='box',pos=fmt(center),
+                  size=fmt([*c['plate_half_size_m'],thickness/2]),euler=fmt([angle,0,0]),
+                  friction=fmt(c['friction']),condim='4',group='2',rgba='0.2 0.8 0.3 0.5',
+                  contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_housing',type='box',pos='0 -0.090 1.020',
+                  size='0.120 0.100 0.070',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
+
+
 def outpost_collision_xml():
     """Exact tilted scoring plate + lower tower support for field_outpost (identical 27.5 deg fixture)."""
     c=settings()
@@ -68,4 +100,36 @@ def outpost_collision_xml():
     # Upper head housing around outpost green light (strictly below tilted plate)
     ET.SubElement(holder,'geom',name='outpost_upper_housing',type='box',pos='-0.2829 -0.090 0.595',
                   size='0.120 0.100 0.065',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
+
+
+def base_static_collision_xml():
+    """Static lower support + left/right horizontal crossbar arms of field_base."""
+    c=settings()
+    if not c['enabled']:return ''
+    holder=ET.Element('holder')
+    top=c['lower_body_top_m']
+    ET.SubElement(holder,'geom',name='base_lower_support',type='box',pos=f'0 0 {top/2}',
+                  size=f'0.38 0.38 {top/2}',group='2',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
+                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
+
+
+def base_slider_collision_xml():
+    """Moving dart-detection module (tilted landing plate + upper head housing) on field_base_slider."""
+    c=settings()
+    if not c['enabled']:return ''
+    angle=np.radians(c['pitch_deg']);normal=np.array([0,-np.sin(angle),np.cos(angle)])
+    thickness=c['plate_thickness_m'];center=np.array(c['plate_top_center_m'])-normal*thickness/2
+    fmt=lambda v:' '.join(map(str,v))
+    holder=ET.Element('holder')
+    ET.SubElement(holder,'geom',name='base_landing_plate',type='box',pos=fmt(center),
+                  size=fmt([*c['plate_half_size_m'],thickness/2]),euler=fmt([angle,0,0]),
+                  friction=fmt(c['friction']),condim='4',group='2',rgba='0.2 0.8 0.3 0.5',
+                  contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_housing',type='box',pos='0 -0.090 1.020',
+                  size='0.120 0.100 0.070',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)

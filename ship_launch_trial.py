@@ -28,7 +28,7 @@ from rigid_state import snapshot,save_plots
 DEFAULT_TRIAL_SPEED=16.0
 
 
-def release_scene(seed,randomization=None):
+def release_scene(seed,randomization=None,target_mode='base'):
     with tempfile.TemporaryDirectory(prefix='ship_trial_') as tmp:
         dart=scene.write_patched_dart(str(Path(tmp)/'dart.xml'))
         xml=scene.build_settling_scene_xml(dart)
@@ -38,7 +38,14 @@ def release_scene(seed,randomization=None):
     position=LauncherPositionRandomizer(m,d,seed=seed,config=position_config).reset(m,d)
     attitude_seed=attitude_config['seed'] if attitude_config and attitude_config['seed'] is not None else seed
     pitch,offset=sample_pose(attitude_config or Path(__file__).with_name('rail_randomization.json'),attitude_seed)
-    yaw,_=heading_at_green(m,d,pitch);yaw+=offset
+    if str(target_mode).lower()=='outpost':
+        osid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_SITE,'outpost_green_light')
+        ogid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'outpost_landing_plate')
+        tgt_xy=d.site_xpos[osid][:2] if osid>=0 else (d.geom_xpos[ogid][:2] if ogid>=0 else np.array([-3.90,14.949]))
+        rack_xy=d.xpos[m.body('field_rack').id][:2]
+        yaw=float(np.degrees(np.arctan2(-(tgt_xy[0]-rack_xy[0]),tgt_xy[1]-rack_xy[1])))+offset
+    else:
+        yaw,_=heading_at_green(m,d,pitch);yaw+=offset
     set_target(m,d,pitch,initialize=True,yaw_degrees=yaw);mujoco.mj_forward(m,d)
     body=m.body('base_link').id;pos=d.xpos[body].copy();quat=np.zeros(4)
     mujoco.mju_mat2Quat(quat,d.xmat[body])
@@ -129,15 +136,21 @@ def run_once(argv=None):
     parser.add_argument('--lite-view',action='store_true',help='hide distant decorative 560k-face field_outpost meshes for smoother 3D viewer FPS')
     parser.add_argument('--rl-model',default=None,help='path to trained PPO run directory (uses best_model.zip / latest_model.zip)')
     parser.add_argument('--rl-tag',choices=('best','latest'),default='best',help='checkpoint tag inside --rl-model directory (default: best)')
+    parser.add_argument('--target-mode',choices=('base','outpost'),default='base',help='RM2027 target: base (24.44m) or outpost (15.20m)')
     args=parser.parse_args(argv)
     from simulation_randomization import settings as random_settings,resolve_seed,sensor_seed,catalog,CONFIG as RANDOM_CONFIG
     random_options=None if args.legacy_randomization else random_settings(args.randomization_config)
+    if args.target_mode=='outpost' and random_options and 'launch_speed' in random_options:
+        ls=random_options['launch_speed']
+        ls['ref_speed_m_s']=14.35;ls['value_m_s']=14.35
+        sc=round(float(ls.get('scatter_m_s',0.22))*0.85,3)
+        ls['scatter_m_s']=sc;ls['range_m_s']=[round(14.35-2.8*sc,2),round(14.35+2.8*sc,2)]
     args.seed=resolve_seed(args.seed,random_options or {'seed':42})
     from simulation_randomization import sample_launch_speed
     speed_override=args.speed is not None
     if args.seed<0 or not np.isfinite([args.seconds]).all() or args.seconds<=0:
         parser.error('invalid seed or duration')
-    xml,direction,info=release_scene(args.seed,randomization=random_options)
+    xml,direction,info=release_scene(args.seed,randomization=random_options,target_mode=args.target_mode)
     launch_radius=info.get('position',{}).get('radius_m')
     args.speed=sample_launch_speed(random_options,args.seed,args.speed,radius_m=launch_radius)
     if not np.isfinite([args.speed]).all() or args.speed<0:
@@ -341,8 +354,12 @@ def run_once(argv=None):
         last_chase_az=None
         vision_overlay=False
         show_zones=False
-        green_sid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_SITE,'base_green_light_center')
-        plate_gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'base_landing_plate')
+        if args.target_mode=='outpost':
+            green_sid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_SITE,'outpost_green_light')
+            plate_gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'outpost_landing_plate')
+        else:
+            green_sid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_SITE,'base_green_light_center')
+            plate_gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'base_landing_plate')
         # Live 50 Hz RL reward breakdown tracker (exact same formula as DartGlideEnv.compute_reward)
         tgt_pos_w=(d.geom_xpos[plate_gid]+np.array([0.,0.,0.08])) if plate_gid>=0 else (d.site_xpos[green_sid]+np.array([0.,0.10,0.16]) if green_sid>=0 else np.array([0.,25.,1.2]))
         plate_pos_w=d.geom_xpos[plate_gid] if plate_gid>=0 else tgt_pos_w-np.array([0.,0.,0.08])
@@ -382,13 +399,13 @@ def run_once(argv=None):
                 r_prox=80.0*np.exp(-0.5*(dm/0.80)**2)+160.0*np.exp(-0.5*(dm/0.30)**2)+200.0*np.exp(-0.5*(dm/0.12)**2)
                 r_close=180.0*np.exp(-0.5*(dm/0.20)**2)+60.0*np.exp(-0.5*(dm/0.50)**2)
                 surf=str(session.first.get('surface','')) if session.first else ''
-                geom_upper = surf.startswith(('base_upper_housing','base_upper_wing'))
+                target_plate_name = 'outpost_landing_plate' if args.target_mode=='outpost' else 'base_landing_plate'
+                geom_upper = surf.startswith(('base_upper_housing','base_upper_wing','outpost_upper_housing'))
+                pz = float(plate_pos_w[2])
                 red_impact = (geom_upper or bool(rew_state.get('entered_red', False))
-                              or float(rew_state.get('min_plate_z', 0.0)) >= 0.87)
-                # Tier follows geom + red-zone/height, identical to
-                # dart_rl_env.py and gpu_dart_env.py.
-                over_plate_skim = (dm < 0.22 and float(rew_state.get('min_plate_z', 0.0)) >= 1.10)
-                if 'base_landing_plate' in surf:
+                              or float(rew_state.get('min_plate_z', 0.0)) >= (pz - 0.25))
+                over_plate_skim = (dm < 0.22 and float(rew_state.get('min_plate_z', 0.0)) >= (pz - 0.02))
+                if target_plate_name in surf:
                     r_term=800.0+r_prox
                 elif (surf and surf!='floor' and red_impact) or over_plate_skim:
                     r_term=20.0+r_close
@@ -471,6 +488,12 @@ def run_once(argv=None):
         if args.auto_launch:
             session.start();wall=time.perf_counter()
         last_sync=0.;last_full_sync=0.;last_text=0.;force_text=True;force_full_sync=True;prev_texts=None;hide_all_hud=False
+        slider_bid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_BODY,'field_base_slider')
+        slider_mid=int(m.body_mocapid[slider_bid]) if slider_bid>=0 else -1
+        slider_x0=float(m.body_pos[slider_bid,0]) if slider_bid>=0 else 0.0
+        bs_cfg=random_options.get('base_slider',{}) if random_options else {}
+        base_slider_moving=False;slider_x=0.0;slider_dir=1.0
+        slider_speed=float(bs_cfg.get('speed_m_s',0.465));slider_limit=float(bs_cfg.get('limit_m',0.28));last_slider_t=time.perf_counter()
         sync_times=deque(maxlen=120);region_count=None
         while viewer.is_running():
             while events:
@@ -490,6 +513,9 @@ def run_once(argv=None):
                 elif key==80:show_parameters=not show_parameters
                 elif key==90:show_zones=not show_zones
                 elif key==75:hide_all_hud=not hide_all_hud
+                elif key==66:
+                    base_slider_moving=not base_slider_moving;last_slider_t=time.perf_counter()
+                    print(f'[BASE SLIDER] {"ON" if base_slider_moving else "PAUSED"} (x={slider_x*100:+.1f}cm, v={slider_speed:.2f}m/s, range=±{slider_limit*100:.0f}cm)',flush=True)
                 elif key in (49,50,51,52,53,54,321,322,323,324,325,326):
                     with viewer.lock():
                         viewer.opt.geomgroup[:2]=1;viewer.opt.geomgroup[2:]=0
@@ -532,6 +558,20 @@ def run_once(argv=None):
                 # to minimize lock hold time and prevent GIL <-> Simulate::mtx deadlocks on keypresses.
                 det_ok_v=bool(controller.telemetry().get('vision_detected',False)) if (vision_overlay and controller is not None) else False
                 gpos_v=d.site_xpos[green_sid].copy() if (vision_overlay and green_sid>=0) else None
+                now_sl=time.perf_counter()
+                if base_slider_moving and slider_bid>=0:
+                    dt_sl=min(0.05,max(0.0,now_sl-last_slider_t))
+                    last_slider_t=now_sl
+                    slider_x+=slider_dir*slider_speed*dt_sl
+                    if slider_x>=slider_limit:slider_x=slider_limit;slider_dir=-1.0
+                    elif slider_x<=-slider_limit:slider_x=-slider_limit;slider_dir=1.0
+                    if slider_mid>=0:
+                        d.mocap_pos[slider_mid,0]=slider_x0+slider_x
+                    else:
+                        m.body_pos[slider_bid,0]=slider_x0+slider_x
+                    mujoco.mj_forward(m,d)
+                else:
+                    last_slider_t=now_sl
                 ppos_v=d.geom_xpos[plate_gid].copy() if (vision_overlay and plate_gid>=0) else None
                 vel_snap=d.qvel[session.va:session.va+3].copy()
                 nose_snap=-d.xmat[body].reshape(3,3)[:,2].copy()
@@ -653,7 +693,7 @@ def run_once(argv=None):
                         texts=[]
                     else:
                         texts=[(font,mujoco.mjtGridPos.mjGRID_TOPLEFT,left_labels,left_values),
-                               (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base | 6 outpost\nH lines | P random parameters | Z reward zones | K hide all HUD',
+                               (font,mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,'SPACE launch | N new trial | R reset | 1 wide | 2 follow | 3 nose | 4 vision | 5 base | 6 outpost\nH lines | P random parameters | Z reward zones | B base move | K hide all HUD',
                                 'PAUSED: experiment ended' if session.phase=='ENDED' else session.reason)]
                         if vision_overlay:
                             tel_v=controller.telemetry() if controller is not None else {}

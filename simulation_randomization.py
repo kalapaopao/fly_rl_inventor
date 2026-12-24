@@ -56,6 +56,11 @@ def settings(path=None, *, config=None):
     display=c.setdefault('display',{'state_sync_hz':60.,'panel_hz':10.})
     if not np.isfinite([display['state_sync_hz'],display['panel_hz']]).all() or not 1<=display['panel_hz']<=display['state_sync_hz']<=240:
         raise ValueError('display requires 1 <= panel_hz <= state_sync_hz <= 240')
+    bs=c.setdefault('base_slider',{'speed_m_s':0.465,'limit_m':0.28})
+    if not isinstance(bs,dict) or any(type(bs.get(k)) not in (int,float) for k in ('speed_m_s','limit_m')):
+        raise ValueError('base_slider requires numeric speed_m_s and limit_m')
+    if not (0.0<=float(bs['speed_m_s'])<=2.0) or not (0.0<=float(bs['limit_m'])<=0.35):
+        raise ValueError('base_slider requires 0 <= speed_m_s <= 2.0 and 0 <= limit_m <= 0.35')
     validate_launch_speed(c.setdefault('launch_speed',dict(randomization_enabled=False,value_m_s=16.,range_m_s=[15.,17.])))
     base_json=json.loads(Path(CONFIG).read_text(encoding='utf-8'))
     validate_servo_link(c.setdefault('servo_link',base_json['servo_link']))
