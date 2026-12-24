@@ -25,16 +25,23 @@ def draw(scene,model,data,config,initial_direction,cached_region_count=None):
         for i in range(4):append_line(scene,corners[i],corners[(i+1)%4],[.95,.95,.95,1],3)
         append_line(scene,np.array([x0,0.5*(y0+y1),zf]),np.array([x1,0.5*(y0+y1),zf]),[.55,.55,.60,1],1)
         append_line(scene,np.array([0.0,y0,zf]),np.array([0.0,y1,zf]),[.55,.55,.60,1],1)
-        # D-shaped landing dispersion zone (R=1.5m, front flat cut at 1.0m along -Y) on BOTH Base and Outpost
+        # D-shaped landing dispersion zone (R from simulation_randomization.json landing_zone, front flat cut = R * ratio)
+        R_lz, fr_lz = 1.5, 2.0 / 3.0
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            _lz = _json.loads((_Path(__file__).resolve().parent / 'simulation_randomization.json').read_text(encoding='utf-8')).get('landing_zone', {})
+            R_lz = float(_lz.get('radius_m', 1.5))
+            fr_lz = min(0.95, max(0.1, float(_lz.get('front_flat_ratio', 2.0 / 3.0))))
+        except Exception:
+            pass
         def draw_d_zone(c_xy, rgba):
-            R, d_front = 1.5, 1.0
-            a0 = math.acos(d_front / R)  # ~48.19 deg from -Y
-            # Arc from +a0 around back (+Y) to 2*pi - a0 (relative to -Y facing)
+            R, d_front = R_lz, R_lz * fr_lz
+            a0 = math.acos(d_front / R)
             ths = np.linspace(a0, 2.0 * math.pi - a0, 49)
             pts = [np.array([c_xy[0] + R * math.sin(t), c_xy[1] - R * math.cos(t), 0.035]) for t in ths]
             for a, b in zip(pts[:-1], pts[1:]):
                 append_line(scene, a, b, rgba, 3)
-            # Front straight chord at y = c_xy[1] - 1.0m
             append_line(scene, pts[-1], pts[0], rgba, 3)
         draw_d_zone(center, [.15, .95, .35, 1])  # Base D-zone (green)
         oid_r = model.body('field_outpost').id if 'field_outpost' in [model.body(i).name for i in range(model.nbody)] else -1

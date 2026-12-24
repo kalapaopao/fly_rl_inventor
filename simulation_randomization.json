@@ -5,6 +5,12 @@
     "state_sync_hz": 30.0,
     "panel_hz": 10.0
   },
+  "landing_zone": {
+    "guide": "最高优先级目标落点D形散布区：只需修改 radius_m，正面平切自动按 2/3 等比例缩放，并自动联动发射架偏航/俯仰/初速散布。",
+    "radius_m": 1.5,
+    "front_flat_ratio": 0.6667,
+    "auto_link_launch_params": true
+  },
   "guide": {
     "purpose": "统一试飞随机化配置；更改后重启程序。seed=null每次新启动抽新种子；--seed优先，固定整数可复现。",
     "scene_inputs": "半径、扇区方位、高度、pitch、yaw，共5个启动随机量。XY是半径/方位派生值。",

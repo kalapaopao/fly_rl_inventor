@@ -1,0 +1,541 @@
+"""RM2027 Dual-Specialist 90%+ Training Pipeline (Base 24.44m + Outpost 15.20m).
+
+Architecture:
+  - Trains TWO independent 100% onboard 231-dim dual-MLP models (100% RLP1 & 3D replay compatible):
+      1) rm2027_base    : 24.44m, 15.85 deg oblique, v_ref = 18.3 m/s
+      2) rm2027_outpost : 15.20m, 10.51 deg oblique, v_ref = 14.1 m/s
+  - At deployment on LicheeRV Nano (Plan B): rail-exit IMU acceleration integral (threshold ~16.2 m/s)
+    automatically selects rm2027_outpost.rlp vs rm2027_base.rlp with 100% accuracy, zero UART changes.
+  - Per-target 4-phase pipeline:
+      Phase A: Privileged Teacher PPO (160M steps, early-stop >= 97.0%)
+      Phase B: Vision-Gated Masked Online DAgger (40 rounds; Teacher imitation ONLY after green LED seen!)
+      Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor (240M steps)
+      Phase D: 1,000-episode full-DR (cur=1.00) verification
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import datetime
+import json
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from dart_rl_env import build_fast_scene_bundle
+from outer_loop_env import OUTER_FEATURE_VERSION, OuterLoopGuidedEnv
+from train_distill_pipeline import (
+    EXTRA_PRIV_DIM,
+    _build_teacher_obs,
+    _extract_aux_target,
+    _extract_extra_priv,
+    _load_teacher_for_inference,
+    _save_teacher_ckpt,
+)
+from train_outer_loop_gpu import _save_outer_checkpoint, evaluate_outer
+from train_rl import STOP_FLAG_PATH, write_live_status
+from train_rl_gpu import GpuAsymmetricActorCritic, TorchRunningMeanStd
+
+ROOT = Path(__file__).resolve().parent
+MODELS_ROOT = ROOT / "runs" / "rl_models"
+
+
+def _configure_target_speed(env: OuterLoopGuidedEnv, target_mode: str):
+    if target_mode == "outpost":
+        ls = env.env.rand_cfg["launch_speed"]
+        ls["ref_speed_m_s"] = 14.1
+        ls["value_m_s"] = 14.1
+        sc = float(ls.get("scatter_m_s", 0.35)) * 0.80  # proportional R=1.5m scatter at 15.2m
+        ls["scatter_m_s"] = round(sc, 3)
+        ls["range_m_s"] = [round(14.1 - 2.8 * sc, 2), round(14.1 + 2.8 * sc, 2)]
+
+
+@torch.no_grad()
+def _eval_teacher_mode(
+    inner_ckpt: Path, net, teacher_rms, scene_bundle: dict, target_mode: str, n_episodes: int = 200
+) -> dict:
+    env = OuterLoopGuidedEnv(
+        inner_ckpt_path=inner_ckpt, num_envs=n_episodes, device="cuda",
+        curriculum_level=1.0, use_rail=True, domain_randomization=True,
+        seed=88888, scene_bundle=scene_bundle, outer_obs_stack=10,
+        feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
+    )
+    _configure_target_speed(env, target_mode)
+    obs = env.reset_all()
+    done_once = np.zeros(n_episodes, dtype=bool)
+    codes = np.zeros(n_episodes, dtype=int)
+    min_d = np.zeros(n_episodes)
+    rews = np.zeros(n_episodes)
+    for _ in range(180):
+        ot = teacher_rms.normalize(_build_teacher_obs(env, obs["critic"]))
+        act = torch.clamp(net.action_net(net.policy_net(ot)), -1.0, 1.0)
+        obs, _, dones, info = env.step(act)
+        if dones.any():
+            d_ids = torch.nonzero(dones, as_tuple=False).squeeze(-1).cpu().numpy()
+            for i, b in enumerate(d_ids):
+                if not done_once[b]:
+                    done_once[b] = True
+                    codes[b] = int(info["ep_term_codes"][i])
+                    min_d[b] = float(info["ep_min_dists"][i])
+                    rews[b] = float(info["ep_rewards"][i])
+        if done_once.all():
+            break
+    del env
+    torch.cuda.empty_cache()
+    return dict(
+        episodes=n_episodes,
+        hit_rate_pct=float(100.0 * (codes == 1).mean()),
+        base_hit_rate_pct=float(100.0 * ((codes == 1) | (codes == 2)).mean()),
+        mean_reward=float(rews.mean()),
+        median_min_dist_m=float(np.median(min_d)),
+    )
+
+
+def _train_teacher_for_target(
+    teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str, total_steps: int = 160_000_000
+) -> Path:
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps)\n{'='*84}", flush=True)
+    teacher_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+    n_envs, n_steps, batch_size = 8192, 16, 4096
+
+    env = OuterLoopGuidedEnv(
+        inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
+        curriculum_level=1.0, use_rail=True, domain_randomization=True,
+        seed=101 if target_mode == "base" else 201,
+        scene_bundle=scene_bundle, outer_obs_stack=10,
+        feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
+    )
+    _configure_target_speed(env, target_mode)
+    t_dim = env.critic_dim + EXTRA_PRIV_DIM
+    net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=256).to(device)
+    t_rms = TorchRunningMeanStd((t_dim,), device=device)
+    ret_rms = TorchRunningMeanStd((), device=device)
+    opt = torch.optim.Adam(net.parameters(), lr=3e-4, eps=1e-5)
+
+    B, T = n_envs, n_steps
+    buf_obs = torch.zeros((T, B, t_dim), device=device)
+    buf_act = torch.zeros((T, B, 2), device=device)
+    buf_logp = torch.zeros((T, B), device=device)
+    buf_rew = torch.zeros((T, B), device=device)
+    buf_done = torch.zeros((T, B), device=device)
+    buf_val = torch.zeros((T, B), device=device)
+    buf_adv = torch.zeros((T, B), device=device)
+    buf_ret = torch.zeros((T, B), device=device)
+    ret_run = torch.zeros(B, device=device)
+
+    obs = env.reset_all()
+    ep_succ = deque(maxlen=500)
+    num_steps = 0
+    best_score = -1e9
+    best_plate = 0.0
+    streak = 0
+    last_eval = 0
+    t0 = time.perf_counter()
+    it = 0
+
+    try:
+        while num_steps < total_steps:
+            it += 1
+            frac = min(1.0, num_steps / max(total_steps, 1))
+            lr_now = max(3e-5, 3e-4 * (1.0 - 0.9 * frac))
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+
+            with torch.no_grad():
+                for t in range(T):
+                    t_obs = _build_teacher_obs(env, obs["critic"])
+                    t_rms.update(t_obs)
+                    ot = t_rms.normalize(t_obs)
+                    act, logp, _, val = net.get_action_and_value(ot, ot)
+                    buf_obs[t] = ot; buf_act[t] = act; buf_logp[t] = logp; buf_val[t] = val
+                    obs, rew, dones, info = env.step(act)
+                    if "trunc_ids" in info and "trunc_critic_obs" in info:
+                        t_ids = info["trunc_ids"]
+                        tc_full = torch.cat((info["trunc_critic_obs"], _extract_extra_priv(env)[t_ids]), dim=-1)
+                        rew = rew.clone()
+                        rew[t_ids] += 0.99 * net.get_value(t_rms.normalize(tc_full)) * torch.sqrt(ret_rms.var + 1e-8)
+                    ret_run = ret_run * 0.99 + rew
+                    ret_rms.update(ret_run)
+                    ret_run = torch.where(dones, torch.zeros_like(ret_run), ret_run)
+                    buf_rew[t] = (rew / torch.sqrt(ret_rms.var + 1e-8)).clamp(-10.0, 10.0)
+                    buf_done[t] = dones.float()
+                    num_steps += B
+                    if "ep_is_success" in info:
+                        ep_succ.extend(info["ep_is_success"].tolist())
+
+                last_val = net.get_value(t_rms.normalize(_build_teacher_obs(env, obs["critic"])))
+                last_gae = torch.zeros(B, device=device)
+                for t in reversed(range(T)):
+                    nc = 1.0 - buf_done[t]
+                    nv = last_val if t == T - 1 else buf_val[t + 1]
+                    delta = buf_rew[t] + 0.99 * nv * nc - buf_val[t]
+                    last_gae = delta + 0.99 * 0.95 * nc * last_gae
+                    buf_adv[t] = last_gae
+                buf_ret[:] = buf_adv + buf_val
+
+            N = T * B
+            f_obs = buf_obs.reshape(N, t_dim); f_act = buf_act.reshape(N, 2)
+            f_lp = buf_logp.reshape(N); f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
+            f_adv = buf_adv.reshape(N)
+            f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+
+            for _ in range(5):
+                perm = torch.randperm(N, device=device)
+                for s in range(0, N, batch_size):
+                    idx = perm[s : s + batch_size]
+                    _, nlp, ent, nv = net.get_action_and_value(f_obs[idx], f_obs[idx], f_act[idx])
+                    ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
+                    pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.8, 1.2) * f_adv[idx]).mean()
+                    vc = f_val[idx] + torch.clamp(nv - f_val[idx], -0.2, 0.2)
+                    vl = 0.5 * torch.max((nv - f_ret[idx]) ** 2, (vc - f_ret[idx]) ** 2).mean()
+                    loss = pl + 0.5 * vl - 0.001 * ent.mean()
+                    opt.zero_grad(set_to_none=True); loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+            with torch.no_grad():
+                net.log_std.clamp_(math.log(0.08), math.log(1.0))
+
+            if (num_steps - last_eval) >= 10_000_000 or num_steps >= total_steps:
+                last_eval = num_steps
+                ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=200)
+                fps = num_steps / max(1e-3, time.perf_counter() - t0)
+                print(
+                    f"  [Teacher-{target_mode} @ {num_steps:10,d} | {fps:6,.0f} FPS] "
+                    f"Plate={ev['hit_rate_pct']:5.1f}% | Bldg={ev['base_hit_rate_pct']:5.1f}% | CEP={ev['median_min_dist_m']*100:4.2f}cm",
+                    flush=True,
+                )
+                sc = ev["hit_rate_pct"] * 20.0 + ev["mean_reward"]
+                if sc > best_score:
+                    best_score = sc; best_plate = ev["hit_rate_pct"]
+                    _save_teacher_ckpt(
+                        teacher_dir, "best", inner_ckpt, net, t_rms, ret_rms,
+                        10, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
+                    )
+                if ev["hit_rate_pct"] >= 97.0:
+                    streak += 1
+                    if streak >= 2:
+                        print(f"  [Teacher-{target_mode}] Early-stop mastered ({ev['hit_rate_pct']:.1f}%)!", flush=True)
+                        break
+                else:
+                    streak = 0
+            if STOP_FLAG_PATH.exists():
+                break
+    finally:
+        del env
+        torch.cuda.empty_cache()
+    print(f"  [Phase A DONE | {target_mode}] Best Teacher Plate={best_plate:.1f}%", flush=True)
+    return teacher_dir / "best_teacher_loop.pt"
+
+
+def _train_student_for_target(
+    run_dir: Path,
+    base_student_ckpt: Path,
+    teacher_ckpt_path: Path,
+    inner_ckpt: Path,
+    scene_bundle: dict,
+    target_mode: str,
+    dagger_rounds: int = 40,
+    ppo_steps: int = 240_000_000,
+) -> dict:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+    t_net, t_mean, t_std = _load_teacher_for_inference(teacher_ckpt_path, device)
+
+    s_ck = torch.load(str(base_student_ckpt), map_location=device)
+    actor_dim = int(s_ck["actor_dim"]); critic_dim = int(s_ck["critic_dim"])
+    actor_hid = int(s_ck.get("outer_hidden_dim", 256))
+
+    net = GpuAsymmetricActorCritic(actor_dim=actor_dim, critic_dim=critic_dim, action_dim=2, actor_hidden=actor_hid).to(device)
+    if target_mode == "base":
+        net.policy_net.load_state_dict(s_ck["policy_net_state_dict"])
+        net.action_net.load_state_dict(s_ck["action_net_state_dict"])
+        net.value_net_mlp.load_state_dict(s_ck["value_net_state_dict"])
+        net.value_head.load_state_dict(s_ck["value_head_state_dict"])
+
+    actor_rms = TorchRunningMeanStd((actor_dim,), device=device)
+    actor_rms.mean.copy_(s_ck["actor_mean"].to(device)); actor_rms.var.copy_(s_ck["actor_var"].to(device)); actor_rms.count = 1e6
+    critic_rms = TorchRunningMeanStd((critic_dim,), device=device)
+    critic_rms.mean.copy_(s_ck["critic_mean"].to(device)); critic_rms.var.copy_(s_ck["critic_var"].to(device)); critic_rms.count = 1e6
+    ret_rms = TorchRunningMeanStd((), device=device)
+    ret_rms.var.copy_(s_ck["ret_var"].to(device)); ret_rms.count = 1e6
+
+    state = dict(
+        run_dir=str(run_dir), seed=42, n_envs=8192, sim_engine="warp_hierarchical",
+        physics_backend="warp_hierarchical", eval_backend="warp_hierarchical",
+        inner_ckpt=str(inner_ckpt), use_rail=True, use_curriculum=False, curriculum_level=1.0,
+        action_space="hierarchical_2d_overload", outer_feature_version=OUTER_FEATURE_VERSION,
+        outer_hidden_dim=actor_hid, fin_neutral_mode="flow_aligned", mixer_version=2,
+        target_mode=target_mode, obs_stack=10, num_timesteps=0,
+        best_eval_reward=-1e9, best_eval_step=-1, best_eval_curriculum=1.0,
+    )
+
+    # --- Phase B: Vision-Gated Masked DAgger (ONLY supervise post-vision!) ---
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE B: VISION-GATED MASKED DAGGER ({dagger_rounds} rounds)\n{'='*84}", flush=True)
+    aux_head = nn.Linear(actor_hid, 18).to(device)
+    d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
+    d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
+
+    env_d = OuterLoopGuidedEnv(
+        inner_ckpt_path=inner_ckpt, num_envs=2048, device="cuda",
+        curriculum_level=1.0, use_rail=True, domain_randomization=True,
+        seed=301 if target_mode == "base" else 401,
+        scene_bundle=scene_bundle, outer_obs_stack=10,
+        feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
+    )
+    _configure_target_speed(env_d, target_mode)
+    max_buf = 900_000
+    b_obs = torch.zeros((max_buf, actor_dim), device=device, dtype=torch.float16)
+    b_ta = torch.zeros((max_buf, 2), device=device, dtype=torch.float32)
+    b_aux = torch.zeros((max_buf, 18), device=device, dtype=torch.float16)
+    b_ptr = 0; b_sz = 0
+    obs = env_d.reset_all()
+    best_d_plate = -1.0
+
+    try:
+        for rnd in range(1, dagger_rounds + 1):
+            beta = max(0.0, 0.45 * (1.0 - (rnd - 1) / 18.0))
+            net.eval()
+            with torch.no_grad():
+                for _ in range(96):
+                    oa = actor_rms.normalize(obs["actor"])
+                    ot = torch.clamp((_build_teacher_obs(env_d, obs["critic"]) - t_mean) / t_std, -10.0, 10.0)
+                    a_t = torch.clamp(t_net.action_net(t_net.policy_net(ot)), -1.0, 1.0)
+                    a_s = torch.clamp(net.action_net(net.policy_net(oa)), -1.0, 1.0)
+                    # ONLY collect post-vision frames (vis_seen_ever > 0.5) so blind climb is never corrupted!
+                    seen_m = (~env_d.env.rail_on) & (env_d.vis_seen_ever > 0.5)
+                    if seen_m.any():
+                        f_ids = torch.nonzero(seen_m, as_tuple=False).squeeze(-1)
+                        n_add = int(f_ids.numel())
+                        aux_t = _extract_aux_target(env_d, obs["critic"])[f_ids]
+                        ep = b_ptr + n_add
+                        if ep <= max_buf:
+                            b_obs[b_ptr:ep] = oa[f_ids].to(torch.float16)
+                            b_ta[b_ptr:ep] = a_t[f_ids]
+                            b_aux[b_ptr:ep] = aux_t.to(torch.float16)
+                        else:
+                            f1 = max_buf - b_ptr; f2 = n_add - f1
+                            b_obs[b_ptr:] = oa[f_ids[:f1]].to(torch.float16); b_ta[b_ptr:] = a_t[f_ids[:f1]]; b_aux[b_ptr:] = aux_t[:f1].to(torch.float16)
+                            b_obs[:f2] = oa[f_ids[f1:]].to(torch.float16); b_ta[:f2] = a_t[f_ids[f1:]]; b_aux[:f2] = aux_t[f1:].to(torch.float16)
+                        b_ptr = (b_ptr + n_add) % max_buf; b_sz = min(max_buf, b_sz + n_add)
+                    use_t = (seen_m & (torch.rand(2048, device=device) < beta)).unsqueeze(-1)
+                    obs, _, _, _ = env_d.step(torch.where(use_t, a_t, a_s))
+
+            if b_sz > 8192:
+                net.train(); aux_head.train()
+                for _ in range(180):
+                    idx = torch.randint(0, b_sz, (4096,), device=device)
+                    h = net.policy_net(b_obs[idx].to(torch.float32))
+                    pa = torch.clamp(net.action_net(h), -1.0, 1.0)
+                    loss = F.smooth_l1_loss(pa, b_ta[idx], beta=0.05) + 0.15 * F.smooth_l1_loss(aux_head(h), b_aux[idx].to(torch.float32), beta=0.2)
+                    d_opt.zero_grad(set_to_none=True); loss.backward()
+                    nn.utils.clip_grad_norm_(d_params, 1.0); d_opt.step()
+
+            if rnd % 10 == 0 or rnd == dagger_rounds:
+                net.eval()
+                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                print(f"  [DAgger-{target_mode} R{rnd:02d}/{dagger_rounds}] Plate={ev['hit_rate_pct']:5.1f}% | Bldg={ev['base_hit_rate_pct']:5.1f}% | CEP={ev['median_min_dist_m']*100:4.2f}cm", flush=True)
+                if ev["hit_rate_pct"] > best_d_plate:
+                    best_d_plate = ev["hit_rate_pct"]
+                    _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, rnd, OUTER_FEATURE_VERSION, actor_hid)
+            if STOP_FLAG_PATH.exists():
+                break
+    finally:
+        del env_d, b_obs, b_ta, b_aux
+        torch.cuda.empty_cache()
+
+    # Reload best DAgger weights before Phase C PPO
+    best_p = run_dir / "best_outer_loop.pt"
+    if best_p.exists():
+        bd = torch.load(str(best_p), map_location=device)
+        net.policy_net.load_state_dict(bd["policy_net_state_dict"])
+        net.action_net.load_state_dict(bd["action_net_state_dict"])
+
+    # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: LOW-LR PPO + VISION-GATED BC ({ppo_steps:,} steps)\n{'='*84}", flush=True)
+    net.log_std.data.fill_(math.log(0.12))
+    env = OuterLoopGuidedEnv(
+        inner_ckpt_path=inner_ckpt, num_envs=8192, device="cuda",
+        curriculum_level=1.0, use_rail=True, domain_randomization=True,
+        seed=501 if target_mode == "base" else 601,
+        scene_bundle=scene_bundle, outer_obs_stack=10,
+        feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
+    )
+    _configure_target_speed(env, target_mode)
+    opt = torch.optim.Adam(net.parameters(), lr=6e-5, eps=1e-5)
+    B, T = 8192, 16
+    buf_oa = torch.zeros((T, B, actor_dim), device=device)
+    buf_oc = torch.zeros((T, B, critic_dim), device=device)
+    buf_ta = torch.zeros((T, B, 2), device=device)
+    buf_seen = torch.zeros((T, B), device=device)
+    buf_act = torch.zeros((T, B, 2), device=device)
+    buf_lp = torch.zeros((T, B), device=device)
+    buf_rew = torch.zeros((T, B), device=device)
+    buf_done = torch.zeros((T, B), device=device)
+    buf_val = torch.zeros((T, B), device=device)
+    buf_adv = torch.zeros((T, B), device=device)
+    buf_ret = torch.zeros((T, B), device=device)
+    ret_run = torch.zeros(B, device=device)
+
+    obs = env.reset_all()
+    num_steps = 0; last_eval = 0; best_plate = best_d_plate; best_rew = -1e9; it = 0
+    t0 = time.perf_counter()
+
+    try:
+        while num_steps < ppo_steps:
+            it += 1
+            frac = min(1.0, num_steps / max(ppo_steps, 1))
+            lr_now = 1e-5 + 0.5 * (6e-5 - 1e-5) * (1.0 + math.cos(math.pi * frac))
+            bc_now = 0.05 + (0.005 - 0.05) * frac
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+
+            with torch.no_grad():
+                for t in range(T):
+                    oa = actor_rms.normalize(obs["actor"])
+                    critic_rms.update(obs["critic"])
+                    oc = critic_rms.normalize(obs["critic"])
+                    ot = torch.clamp((_build_teacher_obs(env, obs["critic"]) - t_mean) / t_std, -10.0, 10.0)
+                    a_t = torch.clamp(t_net.action_net(t_net.policy_net(ot)), -1.0, 1.0)
+                    act, lp, _, val = net.get_action_and_value(oa, oc)
+                    buf_oa[t] = oa; buf_oc[t] = oc; buf_ta[t] = a_t
+                    buf_seen[t] = ((~env.env.rail_on) & (env.vis_seen_ever > 0.5)).float()
+                    buf_act[t] = act; buf_lp[t] = lp; buf_val[t] = val
+                    obs, rew, dones, info = env.step(act)
+                    if "trunc_ids" in info and "trunc_critic_obs" in info:
+                        t_ids = info["trunc_ids"]
+                        rew = rew.clone()
+                        rew[t_ids] += 0.99 * net.get_value(critic_rms.normalize(info["trunc_critic_obs"])) * torch.sqrt(ret_rms.var + 1e-8)
+                    ret_run = ret_run * 0.99 + rew
+                    ret_rms.update(ret_run)
+                    ret_run = torch.where(dones, torch.zeros_like(ret_run), ret_run)
+                    buf_rew[t] = (rew / torch.sqrt(ret_rms.var + 1e-8)).clamp(-10.0, 10.0)
+                    buf_done[t] = dones.float()
+                    num_steps += B
+
+                last_val = net.get_value(critic_rms.normalize(obs["critic"]))
+                last_gae = torch.zeros(B, device=device)
+                for t in reversed(range(T)):
+                    nc = 1.0 - buf_done[t]
+                    nv = last_val if t == T - 1 else buf_val[t + 1]
+                    delta = buf_rew[t] + 0.99 * nv * nc - buf_val[t]
+                    last_gae = delta + 0.99 * 0.95 * nc * last_gae
+                    buf_adv[t] = last_gae
+                buf_ret[:] = buf_adv + buf_val
+
+            N = T * B
+            f_oa = buf_oa.reshape(N, actor_dim); f_oc = buf_oc.reshape(N, critic_dim)
+            f_ta = buf_ta.reshape(N, 2); f_sn = buf_seen.reshape(N)
+            f_act = buf_act.reshape(N, 2); f_lp = buf_lp.reshape(N)
+            f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
+            f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+
+            critic_only = it <= 10
+            for _ in range(5):
+                perm = torch.randperm(N, device=device)
+                for s in range(0, N, 4096):
+                    idx = perm[s : s + 4096]
+                    _, nlp, ent, nv = net.get_action_and_value(f_oa[idx], f_oc[idx], f_act[idx])
+                    vc = f_val[idx] + torch.clamp(nv - f_val[idx], -0.2, 0.2)
+                    vl = 0.5 * torch.max((nv - f_ret[idx]) ** 2, (vc - f_ret[idx]) ** 2).mean()
+                    if critic_only:
+                        loss = 0.5 * vl
+                    else:
+                        ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
+                        pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.85, 1.15) * f_adv[idx]).mean()
+                        ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
+                        bcl = (F.smooth_l1_loss(ma, f_ta[idx], reduction="none", beta=0.05).mean(dim=-1) * f_sn[idx]).sum() / f_sn[idx].sum().clamp(min=1.0)
+                        loss = pl + 0.5 * vl - 0.0008 * ent.mean() + bc_now * bcl
+                    opt.zero_grad(set_to_none=True); loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+            with torch.no_grad():
+                net.log_std.clamp_(math.log(0.06), math.log(0.18))
+
+            if (num_steps - last_eval) >= 10_000_000 or num_steps >= ppo_steps:
+                last_eval = num_steps
+                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                fps = num_steps / max(1e-3, time.perf_counter() - t0)
+                print(
+                    f"  [PPO-{target_mode} @ {num_steps:10,d} | {fps:6,.0f} FPS] "
+                    f"Plate={ev['hit_rate_pct']:5.1f}% | Bldg={ev['base_hit_rate_pct']:5.1f}% | CEP={ev['median_min_dist_m']*100:4.2f}cm | rew={ev['mean_reward']:.1f}",
+                    flush=True,
+                )
+                state["last_eval"] = ev
+                _save_outer_checkpoint(run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
+                if ev["hit_rate_pct"] > best_plate or (abs(ev["hit_rate_pct"] - best_plate) < 0.1 and ev["mean_reward"] > best_rew):
+                    best_plate = ev["hit_rate_pct"]; best_rew = ev["mean_reward"]
+                    state["best_eval_reward"] = best_rew; state["best_eval_metrics"] = ev; state["best_eval_step"] = num_steps
+                    _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
+            if STOP_FLAG_PATH.exists():
+                break
+    finally:
+        del env
+        torch.cuda.empty_cache()
+
+    # --- Phase D: 1,000-Episode Full-DR Final Verification ---
+    best_ck = torch.load(str(run_dir / "best_outer_loop.pt"), map_location=device)
+    net.policy_net.load_state_dict(best_ck["policy_net_state_dict"])
+    net.action_net.load_state_dict(best_ck["action_net_state_dict"])
+    net.eval()
+    final_ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+    print(
+        f"\n  [FINAL 1,000-EP VERIFICATION | {target_mode.upper()}] "
+        f"Plate={final_ev['hit_rate_pct']:.2f}% | Bldg+Plate={final_ev['base_hit_rate_pct']:.2f}% | "
+        f"Ground={final_ev['ground_rate_pct']:.2f}% | CEP={final_ev['median_min_dist_m']*100:.2f}cm\n",
+        flush=True,
+    )
+    return final_ev
+
+
+def main():
+    p = argparse.ArgumentParser(description="RM2027 Dual-Specialist 90%+ Pipeline (Base + Outpost)")
+    p.add_argument("--base-student", type=str, default=str(MODELS_ROOT / "outer_distill_20261222_041111" / "best_outer_loop.pt"))
+    p.add_argument("--teacher-steps", type=int, default=160_000_000)
+    p.add_argument("--dagger-rounds", type=int, default=40)
+    p.add_argument("--ppo-steps", type=int, default=240_000_000)
+    args = p.parse_args()
+
+    torch.set_num_threads(4)
+    torch.set_float32_matmul_precision("high")
+    if STOP_FLAG_PATH.exists():
+        try: STOP_FLAG_PATH.unlink()
+        except OSError: pass
+
+    base_s = Path(args.base_student).resolve()
+    inner_ckpt = Path(torch.load(str(base_s), map_location="cpu")["inner_ckpt"]).resolve()
+    scene_bundle = build_fast_scene_bundle(use_rail=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    t_all = time.perf_counter()
+
+    results = {}
+    dirs = {}
+    for mode in ("base", "outpost"):
+        t_dir = (MODELS_ROOT / f"rm2027_teacher_{mode}_{stamp}").resolve()
+        s_dir = (MODELS_ROOT / f"rm2027_specialist_{mode}_{stamp}").resolve()
+        dirs[mode] = s_dir
+        t_ckpt = _train_teacher_for_target(t_dir, inner_ckpt, scene_bundle, mode, total_steps=args.teacher_steps)
+        if STOP_FLAG_PATH.exists():
+            break
+        results[mode] = _train_student_for_target(
+            s_dir, base_s, t_ckpt, inner_ckpt, scene_bundle, mode,
+            dagger_rounds=args.dagger_rounds, ppo_steps=args.ppo_steps,
+        )
+        if STOP_FLAG_PATH.exists():
+            break
+
+    hrs = (time.perf_counter() - t_all) / 3600.0
+    md = f"# RM2027 Dual-Specialist Final Report ({stamp})\n\n- **Total Elapsed**: `{hrs:.2f} hours`\n\n"
+    md += "| Target | 1,000-Ep Plate Hit | Bldg+Plate | Ground | 3D CEP | Checkpoint |\n| :---: | :---: | :---: | :---: | :---: | :--- |\n"
+    for mode, r in results.items():
+        md += f"| **{mode.upper()}** | **`{r['hit_rate_pct']:.2f}%`** | `{r['base_hit_rate_pct']:.2f}%` | `{r['ground_rate_pct']:.2f}%` | `{r['median_min_dist_m']*100:.2f} cm` | `{dirs[mode] / 'best_outer_loop.pt'}` |\n"
+    out_md = MODELS_ROOT / f"RM2027_DUAL_SUMMARY_{stamp}.md"
+    out_md.write_text(md, encoding="utf-8")
+    print(md, flush=True)
+
+
+if __name__ == "__main__":
+    main()

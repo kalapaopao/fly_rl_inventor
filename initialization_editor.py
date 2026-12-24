@@ -51,7 +51,8 @@ LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m
  vision_stress_dr='真机1/3视觉压力随机化（GRU训练）',normal_ratio='正常视觉局占比',heavy_drop_ratio='高随机丢帧局占比',mid_third_cutoff_ratio='中段1/3后末段盲飞占比',late_open_ratio='晚开眼末段1/3视觉占比',heavy_drop_prob_range='高随机丢帧概率范围',mid_cutoff_t_air_s_range='末段断灯盲飞开始时刻范围 s',late_open_t_air_s_range='晚开眼首次见灯时刻范围 s',
  distance_matched='距离自适应初速',ref_radius_m='标定基准半径 m',ref_speed_m_s='标定基准初速 m/s',slope_m_s_per_m='初速距离斜率 (m/s)/m',scatter_m_s='初速随机散布 ±m/s',
  servo_link='舵机与串口链路参数',angle_limit_deg='舵角限幅 °',servo_rate_deg_s='舵机转速 °/s',servo_lag_ms='舵机一阶滞后 ms',link_delay_ms='串口延迟 ms',link_jitter_ms='串口抖动 ms',corrupt_probability='误码丢包率',watchdog_ms='失联看门狗 ms',imu_delay_ms='IMU上行延迟 ms',
- launch_rail='0.5m 发射滑轨机构',invert_ship_180='飞船倒挂180°发射',rail_length_m='滑轨长度 m',slider_mass_kg='滑块质量 kg',rail_friction_mu='滑轨摩擦系数',hook_pos_body_m='挂钩机体系坐标 m',hook_tip_off_gain='离轨抬头扰动增益')
+ launch_rail='0.5m 发射滑轨机构',invert_ship_180='飞船倒挂180°发射',rail_length_m='滑轨长度 m',slider_mass_kg='滑块质量 kg',rail_friction_mu='滑轨摩擦系数',hook_pos_body_m='挂钩机体系坐标 m',hook_tip_off_gain='离轨抬头扰动增益',
+ landing_zone='🎯 目标落点D形散布区（最高优先级）',radius_m='落点散布区半径 R (m)',front_flat_ratio='正面平切比例（默认2/3=1.0m）',auto_link_launch_params='改半径时自动联动朝向与初速散布')
 
 
 def validate(c):
@@ -91,7 +92,15 @@ class Editor:
         ttk.Label(bar,text='RM2027 一键目标预设：').pack(side='left')
         ttk.Button(bar,text='🎯 敌方基地 (24.44m)',command=lambda:self.apply_target_preset('base')).pack(side='left',padx=4)
         ttk.Button(bar,text='🎯 前哨站 (15.20m)',command=lambda:self.apply_target_preset('outpost')).pack(side='left',padx=4)
-        ttk.Label(root,text='双击任意参数行即可修改；斑马纹高亮防看串行。保存后重启 3D 预览或训练生效。',foreground='#445566').pack(anchor='w',padx=12)
+        # Top-priority Landing Zone Radius R quick control
+        lz_bar=ttk.Frame(root);lz_bar.pack(fill='x',padx=10,pady=(0,4))
+        lz_cfg=self.config.setdefault('landing_zone',{'radius_m':1.5,'front_flat_ratio':0.6667,'auto_link_launch_params':True})
+        self.var_lz_r=tk.StringVar(value=str(lz_cfg.get('radius_m',1.5)))
+        ttk.Label(lz_bar,text='🎯 落点散布区半径 R (m) [最高优先级]:',font=(family,10,'bold'),foreground='#0d47a1').pack(side='left')
+        ent_r=ttk.Entry(lz_bar,textvariable=self.var_lz_r,width=7);ent_r.pack(side='left',padx=6)
+        ent_r.bind('<Return>',lambda _e:self.apply_landing_radius())
+        ttk.Button(lz_bar,text='应用半径并联动朝向/初速',command=self.apply_landing_radius).pack(side='left',padx=4)
+        ttk.Label(lz_bar,text='（改 R 后自动等比例缩放双建筑 D 形区，并同步调整 Yaw/Pitch/初速散布；其余高级参数已折叠防误改）',foreground='#445566').pack(side='left',padx=6)
         pane=ttk.Panedwindow(root,orient='horizontal');pane.pack(fill='both',expand=True,padx=10,pady=8)
         left=ttk.Frame(pane);right=ttk.Frame(pane);pane.add(left,weight=1);pane.add(right,weight=1)
         self.tree=ttk.Treeview(left,columns=('value',));self.tree.heading('#0',text='参数名称',anchor='w');self.tree.heading('value',text='当前值 / 范围',anchor='w')
@@ -105,12 +114,34 @@ class Editor:
         self.description=tk.StringVar();ttk.Label(right,textvariable=self.description,wraplength=460,justify='left').pack(fill='x',pady=10)
         self.fill();root.after(150,self.preview)
 
+    def apply_landing_radius(self):
+        try:
+            R=float(self.var_lz_r.get())
+            if not (0.2<=R<=4.0):raise ValueError('落点区半径 R 须在 0.2 ~ 4.0 m 之间')
+        except Exception as e:
+            messagebox.showerror('输入无效',str(e));return
+        lz=self.config.setdefault('landing_zone',{'radius_m':1.5,'front_flat_ratio':0.6667,'auto_link_launch_params':True})
+        lz['radius_m']=round(R,3)
+        if lz.get('auto_link_launch_params',True):
+            ratio=R/1.5
+            self.config['attitude']['yaw']['half_range_deg']=round(max(0.3,min(5.0,2.0*ratio)),2)
+            self.config['attitude']['pitch']['half_range_deg']=round(max(0.3,min(4.0,1.5*ratio)),2)
+            ls=self.config['launch_speed']
+            sc=round(max(0.05,min(1.0,0.35*ratio)),3)
+            ls['scatter_m_s']=sc
+            v_ref=float(ls.get('ref_speed_m_s',ls.get('value_m_s',18.3)))
+            half_span=max(0.5,round(2.8*sc,2))
+            ls['range_m_s']=[round(v_ref-half_span,2),round(v_ref+half_span,2)]
+        self.fill();self.preview()
+
     def apply_target_preset(self,mode):
         ls=self.config['launch_speed']
+        sc=float(ls.get('scatter_m_s',0.35))
+        half_span=max(0.5,round(2.8*sc,2))
         if mode=='outpost':
-            ls['ref_speed_m_s']=14.1;ls['value_m_s']=14.1;ls['range_m_s']=[13.4,14.8]
+            ls['ref_speed_m_s']=14.1;ls['value_m_s']=14.1;ls['range_m_s']=[round(14.1-half_span,2),round(14.1+half_span,2)]
         else:
-            ls['ref_speed_m_s']=18.3;ls['value_m_s']=18.3;ls['range_m_s']=[17.5,19.1]
+            ls['ref_speed_m_s']=18.3;ls['value_m_s']=18.3;ls['range_m_s']=[round(18.3-half_span,2),round(18.3+half_span,2)]
         self.fill();self.preview()
 
     def fill(self):
@@ -122,7 +153,7 @@ class Editor:
                 is_sec=isinstance(v,dict)
                 tag='section' if (is_sec and len(path)==0) else ('even' if row_idx[0]%2==0 else 'odd')
                 row_idx[0]+=1
-                item=self.tree.insert(parent,'end',text=LABELS.get(k,k),values=('' if is_sec else json.dumps(v,ensure_ascii=False),),open=(len(path)<1 and k in ('position','launch_speed','attitude')),tags=(tag,))
+                item=self.tree.insert(parent,'end',text=LABELS.get(k,k),values=('' if is_sec else json.dumps(v,ensure_ascii=False),),open=(len(path)<1 and k in ('landing_zone','position')),tags=(tag,))
                 if is_sec:walk(v,item,path+(k,))
                 else:self.paths[item]=path+(k,)
         walk(self.config)
@@ -163,12 +194,22 @@ class Editor:
             if p['show_region']:c.create_polygon(*[v for xy in pts for v in xy],fill='#2d5a4c',outline='#38d39f',width=2)
             # Sightlines & markers: Launcher(-6.674,0), Outpost(-3.900,14.949), Base(0,23.514)
             lx,ly=w2c(-6.674,0.0);oxp,oyp=w2c(-3.900,14.949);bx,by=w2c(0.0,23.514)
+            # Draw proportional D-shaped landing zones on BOTH Base & Outpost
+            lz=self.config.get('landing_zone',{})
+            R_lz=float(lz.get('radius_m',1.5));fr_lz=min(0.95,max(0.1,float(lz.get('front_flat_ratio',0.6667))))
+            a0=math.acos(fr_lz)
+            def draw_2d_dzone(cx_w,cy_w,outline_col):
+                ths=[a0+(2*math.pi-2*a0)*i/36 for i in range(37)]
+                dpts=[w2c(cx_w+R_lz*math.sin(t),cy_w-R_lz*math.cos(t)) for t in ths]
+                c.create_polygon(*[v for xy in dpts for v in xy],fill='',outline=outline_col,width=2)
+            draw_2d_dzone(0.0,23.514,'#22ee55')
+            draw_2d_dzone(-3.900,14.949,'#ffdd22')
             c.create_line(lx,ly,bx,by,fill='#22ee55',width=2)
             c.create_line(lx,ly,oxp,oyp,fill='#ffdd22',width=2)
-            c.create_oval(bx-6,by-6,bx+6,by+6,fill='#22ee55',outline='white');c.create_text(bx+34,by,text='基地',fill='#22ee55',font=self.ui_font)
-            c.create_oval(oxp-6,oyp-6,oxp+6,oyp+6,fill='#ffdd22',outline='white');c.create_text(oxp-32,oyp,text='前哨',fill='#ffdd22',font=self.ui_font)
+            c.create_oval(bx-5,by-5,bx+5,by+5,fill='#22ee55',outline='white');c.create_text(bx+34,by,text='基地',fill='#22ee55',font=self.ui_font)
+            c.create_oval(oxp-5,oyp-5,oxp+5,oyp+5,fill='#ffdd22',outline='white');c.create_text(oxp-32,oyp,text='前哨',fill='#ffdd22',font=self.ui_font)
             c.create_oval(lx-5,ly-5,lx+5,ly+5,fill='#ffffff',outline='#000000')
-            c.create_text(width/2,height-16,text=f"RM2027 28m×15m | 扇区中心 {p.get('sector_center_deg',0.0):g}° | 宽 {p['sector_angle_deg']:g}° | 半径 {p['inner_radius_m']:g}~{p['outer_radius_m']:g}m",fill='#d0d8e0',font=self.ui_font)
+            c.create_text(width/2,height-16,text=f"RM2027 28m×15m | 落点D区 R={R_lz:g}m (前切 {R_lz*fr_lz:.2f}m) | 起飞扇区 {p['sector_angle_deg']:g}°",fill='#d0d8e0',font=self.ui_font)
             pitch=a['pitch'];yaw=a['yaw'];h=p['height']
             self.description.set(f"当前初速：{self.config['launch_speed']['range_m_s'] if self.config['launch_speed']['randomization_enabled'] else self.config['launch_speed']['value_m_s']} m/s | 高度：{h['min_m']:g}~{h['max_m']:g} m\nPitch：{pitch['center_deg']-pitch['half_range_deg']:g}~{pitch['center_deg']+pitch['half_range_deg']:g}° | Yaw：{yaw['center_deg']-yaw['half_range_deg']:g}~{yaw['center_deg']+yaw['half_range_deg']:g}° | 温度：{w['temperature_C']['range']} ℃")
         except Exception as e:self.description.set('草稿尚未通过校验：'+str(e))
