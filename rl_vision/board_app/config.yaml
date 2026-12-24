@@ -58,11 +58,11 @@ white_core_fusion: true
 # 预留异步 TPU YOLO 门控开关（当前为 false，走传统绿圆检测 + 2D 卡尔曼）
 yolo_gate_enable: false
 
-# ---- 相机内参（与 front_camera.json 对齐）----
-cam_fx: 1023.2
-cam_fy: 1022.2
-cam_cx: 643.8
-cam_cy: 382.8
+# ---- 相机内参（2次棋盘格53图联合实测标定 RMS=0.248px，与 front_camera.json 对齐）----
+cam_fx: 755.4
+cam_fy: 755.4
+cam_cx: 660.3
+cam_cy: 372.2
 
 # ---- 强化学习策略推理（50Hz 常驻运行）----
 rl_enable: true
