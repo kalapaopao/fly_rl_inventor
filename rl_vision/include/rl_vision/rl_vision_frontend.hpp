@@ -36,6 +36,10 @@ struct VisionFrameOutput {
     TrackState track{};
     RlVisionObs rl_obs{};
     UartTargetTelemetry uart_telemetry{};
+    // YOLO gate diagnostics for flight black-box CSV analysis
+    int yolo_boxes = 0;
+    float yolo_max_conf = 0.0f;
+    float yolo_infer_ms = 0.0f;
 };
 
 /// End-to-end C++17 RL Vision Frontend for LicheeRV Nano.
@@ -60,6 +64,9 @@ public:
 
     /// Thread-safe: publish latest asynchronous TPU YOLO detection snapshot (called at 30..60Hz).
     void update_yolo_gate(const YoloGateSnapshot& snapshot);
+
+    /// Update latest body gyro rates (rad/s) for YOLO latency box shift & dynamic expansion.
+    void update_gyro_hint(float gx_rad_s, float gy_rad_s, float gz_rad_s);
 
     /// Access internal thread-safe YoloGateBuffer (e.g. to bind directly to AsyncYoloWorker).
     YoloGateBuffer& yolo_gate_buffer() { return yolo_buffer_; }
@@ -110,6 +117,7 @@ private:
     double last_valid_t_ = -1.0;
 
     // Strapdown camera angular rate & v3 plate-projection factors (matches outer_loop_env.py)
+    std::array<float, 3> last_gyro_rad_s_{0.0f, 0.0f, 0.0f};
     float cam_sx_ = 0.0f;
     float cam_sy_ = 0.0f;
     float cam_half_w_over_fx_ = 0.0f;

@@ -24,7 +24,7 @@
     "yuv420": true,
     "detect_stride": 1,
     "detect_sample_steps": 1,
-    "exposure_us_reference": 3000,
+    "exposure_us_reference": 1500,
     "noise_std_rgb": 0.0,
     "seed": 0
   },

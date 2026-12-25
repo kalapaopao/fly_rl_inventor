@@ -268,9 +268,9 @@ class RlPolicyFlightLoop:
         j_id = int(m.body_jntadr[self._body_id])
         self._dof_adr = int(m.jnt_dofadr[j_id]) if j_id >= 0 else 0
         self._prev_v_origin = d.qvel[self._dof_adr : self._dof_adr + 3].copy()
-        is_outpost = "outpost" in str(getattr(self, "run_dir", "")).lower()
+        is_outpost = "outpost" in str(getattr(self, "model_dir", "")).lower()
         try:
-            st_p = Path(getattr(self, "run_dir", "")) / "train_state.json"
+            st_p = Path(getattr(self, "model_dir", "")) / "train_state.json"
             if st_p.exists():
                 import json as _json
                 if str(_json.loads(st_p.read_text(encoding="utf-8")).get("target_mode", "")).lower() == "outpost":
@@ -280,14 +280,18 @@ class RlPolicyFlightLoop:
         site_name = "outpost_green_light" if is_outpost else "base_green_light_center"
         plate_name = "outpost_landing_plate" if is_outpost else "base_landing_plate"
         sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, site_name)
+        self._green_sid = int(sid)
+        self._green_plate_gid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, plate_name))
+        self._is_outpost_target = bool(is_outpost)
         if sid >= 0:
             self._green_world = d.site_xpos[sid].copy()
         else:
-            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, plate_name)
+            gid = self._green_plate_gid
             if gid >= 0:
                 self._green_world = d.geom_xpos[gid].copy() + (np.array([0.0, -0.0977, -0.0740]) if is_outpost else np.zeros(3))
             else:
                 self._green_world = np.array([0.0, 12.0, 1.5])
+        print(f"[RL Controller] target={'OUTPOST' if is_outpost else 'BASE'} | green_world={np.round(self._green_world, 3)}", flush=True)
         self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "rail_slider_slide")
         if self._rail_slider_id < 0:
             self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "launch_rail_slider_slide")
@@ -408,7 +412,9 @@ class RlPolicyFlightLoop:
             self.last_accel = a_rx
             self.last_g_body = gb_rx
 
-        # 2. Update analytic pinhole vision (same observation model as RL training)
+        # 2. Update analytic pinhole vision (same observation model as RL training; tracks live base slider!)
+        if getattr(self, "_green_sid", -1) >= 0:
+            self._green_world = d.site_xpos[self._green_sid].copy()
         pos = d.xpos[self._body_id]
         xmat = d.xmat[self._body_id].reshape(3, 3)
         self.last_vis = self.vision.step(t_cur, pos, xmat, self._green_world)

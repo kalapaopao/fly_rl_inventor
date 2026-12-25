@@ -114,6 +114,7 @@ void test_rl_observation_exact_alignment() {
     const int W = 1280, H = 720;
     RlVisionConfig cfg{};
     cfg.use_kalman_velocity = false; // Exact finite-difference mode matching FastPinholeVision
+    cfg.tracker.acquire_confirm_frames = 1; // Legacy single-frame alignment test
     RlVisionFrontend fe(cfg);
 
     // Frame 0 at t=0.10s: target at (771.8, 292.8) -> dx = +0.20, dy = +0.25
@@ -305,6 +306,50 @@ void test_letterbox_and_async_yolo_worker() {
           "AsyncYoloWorker published snapshot into frontend YoloGateBuffer");
 }
 
+void test_dual_track_kalman_handoff() {
+    const int W = 1280, H = 720;
+    RlVisionConfig cfg{};
+    cfg.yolo_gate.enabled = true;
+    cfg.yolo_gate.require_yolo_for_acquire = false; // Peer dual-track relay
+    cfg.tracker.acquire_confirm_frames = 2;
+    RlVisionFrontend fe(cfg);
+
+    // Frame 0: far-range green blob A at (300, 500) with 0 YOLO boxes -> pending (not locked yet!)
+    std::vector<uint8_t> rgb_a(static_cast<size_t>(W) * H * 3, 10);
+    draw_circle_rgb(rgb_a, W, H, 300.0f, 500.0f, 8.0f, 10, 220, 20);
+    ImageView view_a{PixelFormat::kRGB888, W, H, rgb_a.data(), nullptr, nullptr, W * 3, 0, 0, 1088};
+
+    YoloGateSnapshot empty_snap{};
+    empty_snap.timestamp_s = 0.10;
+    empty_snap.count = 0;
+    fe.update_yolo_gate(empty_snap);
+    const VisionFrameOutput o0 = fe.process_frame(view_a, 0.10);
+    check(!o0.track.locked, "DualTrack F0: single-frame flash must NOT lock (acquire_confirm_frames=2)");
+
+    // Frame 1: 2nd consecutive frame at A (304, 496) -> locks via traditional green-beacon track!
+    empty_snap.timestamp_s = 0.1125;
+    fe.update_yolo_gate(empty_snap);
+    const VisionFrameOutput o1 = fe.process_frame(view_a, 0.1125);
+    check(o1.track.locked && !o1.track.yolo_verified, "DualTrack F1: locks on 2nd frame via peer green track");
+    check(nearf(o1.track.u_px, 300.0f, 3.0f), "DualTrack F1: locked u near 300");
+
+    // Frame 2: YOLO confirms true target B at (780, 320) far outside A's Kalman gate!
+    std::vector<uint8_t> rgb_ab = rgb_a;
+    draw_circle_rgb(rgb_ab, W, H, 780.0f, 320.0f, 10.0f, 10, 230, 20);
+    ImageView view_ab{PixelFormat::kRGB888, W, H, rgb_ab.data(), nullptr, nullptr, W * 3, 0, 0, 1088};
+    YoloGateSnapshot yolo_b{};
+    yolo_b.timestamp_s = 0.125;
+    yolo_b.add_box(YoloBox{740.0f, 270.0f, 820.0f, 350.0f, 0.85f, YoloClassId::kBase});
+    fe.update_yolo_gate(yolo_b);
+    const VisionFrameOutput o2 = fe.process_frame(view_ab, 0.125);
+    check(o2.track.locked && o2.track.yolo_verified && o2.track.target_switched,
+          "DualTrack F2: YOLO cleanly hands off from false target A to true target B");
+    check(nearf(o2.track.u_px, 780.0f, 3.0f) && nearf(o2.track.v_px, 320.0f, 3.0f),
+          "DualTrack F2: switched position exact at B (780, 320)");
+    check(nearf(o2.track.vu_px_s, 0.0f, 1e-3f) && nearf(o2.track.vv_px_s, 0.0f, 1e-3f),
+          "DualTrack F2: velocity cleanly reset to 0 (no velocity spike on handoff!)");
+}
+
 } // namespace
 
 int main() {
@@ -314,6 +359,7 @@ int main() {
     test_kalman_gate_rejects_single_frame_distractor();
     test_yolo_gate_rejects_huge_bright_green_distractor();
     test_letterbox_and_async_yolo_worker();
+    test_dual_track_kalman_handoff();
 
     if (g_failures == 0) {
         std::printf("PASS all rl_vision C++ tests!\n");

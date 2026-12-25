@@ -80,10 +80,15 @@ void RlVisionFrontend::reset() {
     plate_mem_dx_ = 0.0f;
     plate_mem_dy_ = 0.0f;
     vis_seen_ever_ = 0.0f;
+    last_gyro_rad_s_ = {0.0f, 0.0f, 0.0f};
 }
 
 void RlVisionFrontend::update_yolo_gate(const YoloGateSnapshot& snapshot) {
     yolo_buffer_.publish(snapshot);
+}
+
+void RlVisionFrontend::update_gyro_hint(float gx_rad_s, float gy_rad_s, float gz_rad_s) {
+    last_gyro_rad_s_ = {gx_rad_s, gy_rad_s, gz_rad_s};
 }
 
 VisionFrameOutput RlVisionFrontend::process_frame(const ImageView& img, double timestamp_s) {
@@ -91,7 +96,8 @@ VisionFrameOutput RlVisionFrontend::process_frame(const ImageView& img, double t
 
     SearchPrior prior = tracker_.make_search_prior(timestamp_s);
 
-    // Apply asynchronous TPU YoloGate if enabled
+    // Apply asynchronous TPU YoloGate (peer dual-track relay with traditional green-beacon track)
+    bool yolo_verified_frame = false;
     if (cfg_.yolo_gate.enabled) {
         const YoloGateSnapshot snap = yolo_buffer_.latest();
         const bool fresh = (snap.timestamp_s >= 0.0) &&
@@ -105,19 +111,53 @@ VisionFrameOutput RlVisionFrontend::process_frame(const ImageView& img, double t
         }
 
         if (fresh) {
-            prior.gate_active = true;
-            prior.num_gate_regions = 0;
+            const float dt_yolo = static_cast<float>(std::max(0.0, timestamp_s - snap.timestamp_s));
+            // Gyro-compensated box shift & dynamic expansion during 50..70ms YOLO latency
+            const float shift_u = gyro_sign_x_ * last_gyro_rad_s_[1] * dt_yolo * cfg_.camera.fx;
+            const float shift_v = -gyro_sign_y_ * last_gyro_rad_s_[0] * dt_yolo * cfg_.camera.fy;
+            const float omega_mag = std::sqrt(last_gyro_rad_s_[0] * last_gyro_rad_s_[0] +
+                                              last_gyro_rad_s_[1] * last_gyro_rad_s_[1]);
+            const float extra_pad = cfg_.yolo_gate.gyro_expand_scale * omega_mag * dt_yolo * cfg_.camera.fx;
+
+            out.yolo_infer_ms = snap.infer_ms;
+            int n_valid_boxes = 0;
+            float max_conf = 0.0f;
             for (int i = 0; i < snap.count && i < YoloGateSnapshot::kMaxBoxes; ++i) {
                 const YoloBox& box = snap.boxes[static_cast<size_t>(i)];
+                // Enemy team color filter (0 = blue, 1 = red)
+                if (cfg_.yolo_gate.enemy_color == EnemyColorFilter::kBlue &&
+                    box.class_id != YoloClassId::kTargetBlue) {
+                    continue;
+                }
+                if (cfg_.yolo_gate.enemy_color == EnemyColorFilter::kRed &&
+                    box.class_id != YoloClassId::kTargetRed) {
+                    continue;
+                }
                 const float min_sc = (box.class_id == YoloClassId::kBase)
                     ? cfg_.yolo_gate.base_min_score
                     : cfg_.yolo_gate.light_min_score;
                 if (box.score < min_sc) continue;
-                if (prior.num_gate_regions < SearchPrior::kMaxGateRegions) {
-                    prior.gate_regions[static_cast<size_t>(prior.num_gate_regions++)] =
-                        expand_yolo_box_to_bbox(box, cfg_.yolo_gate, active_x0, active_x1, img.height);
+                if (box.score > max_conf) max_conf = box.score;
+                if (n_valid_boxes < SearchPrior::kMaxGateRegions) {
+                    prior.gate_regions[static_cast<size_t>(n_valid_boxes++)] =
+                        expand_yolo_box_to_bbox(box, cfg_.yolo_gate, active_x0, active_x1, img.height,
+                                                shift_u, shift_v, extra_pad);
                 }
             }
+            out.yolo_boxes = n_valid_boxes;
+            out.yolo_max_conf = max_conf;
+            if (n_valid_boxes > 0) {
+                // YOLO found valid enemy target box(es): constrain green-beacon centroid strictly inside them
+                prior.gate_active = true;
+                prior.num_gate_regions = n_valid_boxes;
+                yolo_verified_frame = true;
+            } else if (cfg_.yolo_gate.require_yolo_for_acquire && !prior.valid) {
+                // Strict mode: block unverified acquisition when YOLO sees 0 boxes
+                prior.gate_active = true;
+                prior.num_gate_regions = 0;
+            }
+            // Dual-track relay (require_yolo_for_acquire==false): when far-range YOLO has 0 boxes,
+            // leave gate_active=false so peer traditional green-beacon track acquires at 20m!
         } else if (prior.valid && cfg_.yolo_gate.allow_tracker_fallback_when_stale) {
             // Stale YOLO while already locked: stay strictly inside Kalman ROI (no full-frame distractor scan)
             const int half = std::max(
@@ -139,7 +179,10 @@ VisionFrameOutput RlVisionFrontend::process_frame(const ImageView& img, double t
     }
 
     out.detection = detector_.detect(img, prior);
-    out.track = tracker_.update(out.detection, timestamp_s);
+    out.track = tracker_.update(out.detection, timestamp_s, yolo_verified_frame, out.yolo_max_conf);
+    if (out.track.target_switched) {
+        has_prev_valid_ = false; // prevent finite-difference velocity spike on clean target handoff
+    }
 
     const float half_w = 0.5f * static_cast<float>(cfg_.camera.width);
     const float half_h = 0.5f * static_cast<float>(cfg_.camera.height);

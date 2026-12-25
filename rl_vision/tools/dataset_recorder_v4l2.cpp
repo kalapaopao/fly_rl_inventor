@@ -78,7 +78,7 @@ struct Config {
     int width = 1280;
     int height = 720;
     int fps = 30;
-    int exposure_us = 3000; // Matches front_camera.json exposure_us_reference
+    int exposure_us = 1500; // Matches front_camera.json exposure_us_reference
     int save_every = 5;     // Save 1 frame every N captured frames (e.g., 30fps / 5 = 6Hz)
     int duration_s = 60;    // 0 = until Ctrl+C
     std::string pixfmt = "mjpg"; // "mjpg" (recommended, saves .jpg) or "nv21" (saves .nv21)

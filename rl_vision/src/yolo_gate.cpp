@@ -64,21 +64,28 @@ YoloBox map_yolo_box_to_camera(float x0_in, float y0_in, float x1_in, float y1_i
 
 BBox expand_yolo_box_to_bbox(const YoloBox& box,
                              const YoloGateConfig& cfg,
-                             int active_x0, int active_x1, int img_h) {
+                             int active_x0, int active_x1, int img_h,
+                             float shift_u_px, float shift_v_px,
+                             float extra_pad_px) {
     const float bw = std::max(1.0f, box.x1 - box.x0);
     const float bh = std::max(1.0f, box.y1 - box.y0);
     const float ratio = (box.class_id == YoloClassId::kBase)
         ? cfg.base_expand_ratio
         : cfg.light_expand_ratio;
 
-    const float pad_x = std::max(cfg.min_pad_px, bw * ratio);
-    const float pad_y = std::max(cfg.min_pad_px, bh * ratio);
+    const float pad_x = std::max(cfg.min_pad_px, bw * ratio) + std::max(0.0f, extra_pad_px);
+    const float pad_y = std::max(cfg.min_pad_px, bh * ratio) + std::max(0.0f, extra_pad_px);
+
+    const float x0_s = box.x0 + shift_u_px;
+    const float y0_s = box.y0 + shift_v_px;
+    const float x1_s = box.x1 + shift_u_px;
+    const float y1_s = box.y1 + shift_v_px;
 
     BBox out{};
-    out.x0 = clamp_int(static_cast<int>(std::floor(box.x0 - pad_x)), active_x0, std::max(active_x0, active_x1 - 1));
-    out.y0 = clamp_int(static_cast<int>(std::floor(box.y0 - pad_y)), 0, std::max(0, img_h - 1));
-    out.x1 = clamp_int(static_cast<int>(std::ceil(box.x1 + pad_x)), out.x0, std::max(out.x0, active_x1 - 1));
-    out.y1 = clamp_int(static_cast<int>(std::ceil(box.y1 + pad_y)), out.y0, std::max(out.y0, img_h - 1));
+    out.x0 = clamp_int(static_cast<int>(std::floor(x0_s - pad_x)), active_x0, std::max(active_x0, active_x1 - 1));
+    out.y0 = clamp_int(static_cast<int>(std::floor(y0_s - pad_y)), 0, std::max(0, img_h - 1));
+    out.x1 = clamp_int(static_cast<int>(std::ceil(x1_s + pad_x)), out.x0, std::max(out.x0, active_x1 - 1));
+    out.y1 = clamp_int(static_cast<int>(std::ceil(y1_s + pad_y)), out.y0, std::max(out.y0, img_h - 1));
     return out;
 }
 

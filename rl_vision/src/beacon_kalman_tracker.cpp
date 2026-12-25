@@ -81,11 +81,14 @@ SearchPrior BeaconKalmanTracker::make_search_prior(double timestamp_s) const {
     return prior;
 }
 
-void BeaconKalmanTracker::init_lock(const DetectionResult& det, double timestamp_s) {
+void BeaconKalmanTracker::init_lock(const DetectionResult& det, double timestamp_s, bool yolo_verified, bool switched) {
+    // Cleanly reset KF position & zero velocity (prevents velocity spike on target handoff!)
     kf_u_.init(det.u_px, 0.0f);
     kf_v_.init(det.v_px, 0.0f);
     state_.locked = true;
     state_.raw_detected = true;
+    state_.yolo_verified = yolo_verified;
+    state_.target_switched = switched;
     state_.u_px = det.u_px;
     state_.v_px = det.v_px;
     state_.vu_px_s = 0.0f;
@@ -99,7 +102,8 @@ void BeaconKalmanTracker::init_lock(const DetectionResult& det, double timestamp
     pending_count_ = 0;
 }
 
-TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timestamp_s) {
+TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timestamp_s,
+                                       bool yolo_verified, float yolo_conf) {
     float dt = 0.0f;
     if (has_last_update_) {
         dt = static_cast<float>(std::max(0.0, std::min(0.5, timestamp_s - last_update_t_)));
@@ -109,6 +113,7 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
 
     state_.gate_rejected = false;
     state_.raw_detected = false;
+    state_.target_switched = false;
 
     if (state_.locked && dt > 0.0f) {
         kf_u_.predict(dt, cfg_.process_noise_pos, cfg_.process_noise_vel, cfg_.velocity_decay_per_s);
@@ -117,7 +122,38 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
 
     if (det.detected) {
         if (!state_.locked) {
-            init_lock(det, timestamp_s);
+            // Initial acquisition: require `acquire_confirm_frames` consecutive consistent frames
+            // (YOLO-verified detections can lock immediately on 1st frame or obey confirm count)
+            const int need = yolo_verified ? 1 : std::max(1, cfg_.acquire_confirm_frames);
+            if (need <= 1) {
+                init_lock(det, timestamp_s, yolo_verified, false);
+                return state_;
+            }
+            if (has_pending_) {
+                const float pdu = det.u_px - pending_u_;
+                const float pdv = det.v_px - pending_v_;
+                if (std::sqrt(pdu * pdu + pdv * pdv) <= cfg_.gate_px_base) {
+                    ++pending_count_;
+                    pending_u_ = det.u_px;
+                    pending_v_ = det.v_px;
+                    if (pending_count_ >= need) {
+                        init_lock(det, timestamp_s, yolo_verified, false);
+                        return state_;
+                    }
+                } else {
+                    pending_u_ = det.u_px;
+                    pending_v_ = det.v_px;
+                    pending_count_ = 1;
+                }
+            } else {
+                has_pending_ = true;
+                pending_u_ = det.u_px;
+                pending_v_ = det.v_px;
+                pending_count_ = 1;
+            }
+            state_.age_s = (last_valid_t_ >= 0.0)
+                ? static_cast<float>(std::max(0.0, timestamp_s - last_valid_t_))
+                : 1.0f;
             return state_;
         }
 
@@ -136,6 +172,7 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
             kf_v_.update(det.v_px, r_var);
 
             state_.raw_detected = true;
+            if (yolo_verified) state_.yolo_verified = true;
             state_.u_px = kf_u_.pos;
             state_.v_px = kf_v_.pos;
             state_.vu_px_s = kf_u_.vel;
@@ -150,6 +187,16 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
             return state_;
         }
 
+        // Dual-track handoff: if current lock was unverified far-range blob and a YOLO-verified
+        // target arrives outside the gate:
+        //   - High-confidence YOLO (>= yolo_high_conf_override, default 0.75): switch immediately (vel=0)
+        //   - Moderate-confidence YOLO (< 0.75): require `reacquire_confirm_frames` (2) consecutive frames
+        //     below so a single spurious low-conf YOLO false positive cannot hijack the track!
+        if (yolo_verified && !state_.yolo_verified && yolo_conf >= cfg_.yolo_high_conf_override) {
+            init_lock(det, timestamp_s, true, true);
+            return state_;
+        }
+
         // Outside gate: check if this is a persistent real re-acquisition
         state_.gate_rejected = true;
         if (has_pending_) {
@@ -160,7 +207,7 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
                 pending_u_ = det.u_px;
                 pending_v_ = det.v_px;
                 if (pending_count_ >= std::max(1, cfg_.reacquire_confirm_frames)) {
-                    init_lock(det, timestamp_s);
+                    init_lock(det, timestamp_s, yolo_verified, true);
                     return state_;
                 }
             } else {
@@ -174,7 +221,7 @@ TrackState BeaconKalmanTracker::update(const DetectionResult& det, double timest
             pending_v_ = det.v_px;
             pending_count_ = 1;
             if (cfg_.reacquire_confirm_frames <= 1) {
-                init_lock(det, timestamp_s);
+                init_lock(det, timestamp_s, yolo_verified, true);
                 return state_;
             }
         }

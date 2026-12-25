@@ -152,6 +152,15 @@ def main(argv=None):
             bs_cfg=preview.env.rand_cfg.get('base_slider',{})
             base_slider_moving=False;slider_x=float(preview.env.base_slider_x[0].item()) if hasattr(preview.env,'base_slider_x') else 0.0
             slider_dir=1.0;slider_speed=0.465;slider_limit=float(bs_cfg.get('limit_m',0.28))
+            team_is_blue=True
+            team_led_gids=[]
+            for _g in range(preview.model.ngeom):
+                _gn=mujoco.mj_id2name(preview.model,mujoco.mjtObj.mjOBJ_GEOM,_g) or ''
+                if _gn.startswith(('field_base_slider_color_','field_base_static_color_','field_outpost_color_')):
+                    _mid=int(preview.model.geom_matid[_g])
+                    _rgba=preview.model.mat_rgba[_mid] if _mid>=0 else preview.model.geom_rgba[_g]
+                    if (_rgba[2]>0.7 and _rgba[0]<0.35 and _rgba[1]<0.65) or (_rgba[0]>0.7 and _rgba[1]<0.25 and _rgba[2]<0.25):
+                        team_led_gids.append(_g)
             if slider_mid>=0:
                 preview.data.mocap_pos[slider_mid,0]=slider_x0+slider_x
                 mujoco.mj_forward(preview.model,preview.data)
@@ -195,6 +204,15 @@ def main(argv=None):
                             base_slider_moving=not base_slider_moving
                             last_slider_t=time.perf_counter()
                             print(f'[BASE SLIDER] {"ON" if base_slider_moving else "PAUSED"} (x={slider_x*100:+.1f}cm, v={slider_speed:.2f}m/s, range=±{slider_limit*100:.0f}cm)',flush=True)
+                        elif key in [ord('C'),ord('c')]:
+                            team_is_blue=not team_is_blue
+                            _col=np.array([0.06,0.45,1.0,1.0],dtype=np.float32) if team_is_blue else np.array([1.0,0.06,0.06,1.0],dtype=np.float32)
+                            with handle.lock():
+                                for _g in team_led_gids:
+                                    preview.model.geom_rgba[_g]=_col
+                                    _mid=int(preview.model.geom_matid[_g])
+                                    if _mid>=0:preview.model.mat_rgba[_mid]=_col
+                            print(f'[TEAM LED] Switched to {"BLUE (蓝方)" if team_is_blue else "RED (红方)"} ({len(team_led_gids)} strips)',flush=True)
                         elif key==258:
                             with handle.lock():
                                 native=native_simulator(handle)

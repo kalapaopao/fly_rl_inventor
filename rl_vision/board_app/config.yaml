@@ -2,11 +2,10 @@
 # 上电自启动服务（/etc/init.d/S99rl_vision）默认读取同目录下的 config_boot.yaml。
 # 修改后重新运行 sh start.sh 生效；sh start.sh --check-config 可校验配置。
 
-# ---- 曝光与增益（高速飞行防拖影 + 看清基地轮廓推荐配置）----
+# ---- 曝光与增益（与 front_camera.json / 采集工具统一 1500us 低曝光，防拖影 + 凸显灯条与绿圆灯）----
 exposure_mode: manual
-# 2000~3000us：20m/s 飞行与 60deg/s 机动下拖影 <= 2~3px；绝不建议超过 4000us
-manual_exposure_us: 2500
-# 优先加模拟增益提亮基地轮廓（2048=2x, 3072=3x），无运动拖影；dgain/ispgain 保持 1024
+manual_exposure_us: 1500
+# 1024=1x 原始低噪，2048=2x 轻微提亮；dgain/ispgain 保持 1024
 manual_analog_gain_x1024: 2048
 manual_digital_gain_x1024: 1024
 manual_isp_gain_x1024: 1024
@@ -55,8 +54,11 @@ yuv_u_max: 115
 yuv_v_max: 112
 yuv_chroma_excess_min: 28
 white_core_fusion: true
-# 预留异步 TPU YOLO 门控开关（当前为 false，走传统绿圆检测 + 2D 卡尔曼）
+# 异步 TPU YOLO 双轨门控配置（false=纯传统80fps绿圆+卡尔曼；true=双轨接力+YOLO阵营校验）
 yolo_gate_enable: false
+yolo_model: rm2027_yolo_320_int8.cvimodel
+# 敌方阵营颜色过滤：blue | red | any（赛前锁死敌方颜色）
+yolo_enemy_color: blue
 
 # ---- 相机内参（2次棋盘格53图联合实测标定 RMS=0.248px，与 front_camera.json 对齐）----
 cam_fx: 755.4

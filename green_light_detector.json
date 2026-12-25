@@ -6,5 +6,28 @@
   "area_min_px": 1,
   "area_max_fraction": 0.08,
   "aspect_max": 3.0,
-  "fill_min": 0.40
+  "fill_min": 0.40,
+  "yolo_gate": {
+    "enabled": true,
+    "weights": "runs/detect/runs/yolo/rm2027_dart_target_final/weights/best.pt",
+    "team_color": "blue",
+    "team_color_options": "blue | red | any (赛前在此锁死敌方阵营颜色)",
+    "conf": 0.25,
+    "imgsz": 640,
+    "pad_px": 10,
+    "fallback_to_blob": true
+  },
+  "center_roi": {
+    "enabled": false,
+    "x_min_frac": 0.18,
+    "x_max_frac": 0.82,
+    "y_min_frac": 0.12,
+    "y_max_frac": 0.88
+  },
+  "tracking_gate": {
+    "enabled": true,
+    "confirm_frames": 2,
+    "max_jump_px": 140.0,
+    "max_lost_frames": 6
+  }
 }

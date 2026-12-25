@@ -17,8 +17,17 @@ namespace rl_vision {
 ///   - kBase: whole target/base structure (high recall at 15..27m)
 ///   - kGreenLight: green beacon itself (takes over at close range <8m when base exceeds FOV)
 enum class YoloClassId : uint8_t {
-    kBase = 0,
-    kGreenLight = 1,
+    kBase = 0,        // Legacy alias / class 0: dart_target_blue
+    kGreenLight = 1,  // Legacy alias / class 1: dart_target_red
+    kTargetBlue = 0,
+    kTargetRed = 1,
+};
+
+/// Enemy team filter for 2-class RM2027 YOLO model (0=blue, 1=red).
+enum class EnemyColorFilter : uint8_t {
+    kAny = 0,
+    kBlue = 1,
+    kRed = 2,
 };
 
 /// Single YOLO detection box in full-resolution camera pixel coordinates [0, W) x [0, H).
@@ -37,6 +46,7 @@ struct YoloGateSnapshot {
 
     double timestamp_s = -1.0;
     uint64_t frame_seq = 0;
+    float infer_ms = 0.0f;
     int count = 0;
     std::array<YoloBox, kMaxBoxes> boxes{};
 
@@ -56,6 +66,9 @@ struct YoloGateConfig {
     /// Maximum allowed age of the latest YOLO snapshot before it is considered stale (s).
     float max_age_s = 0.15f;
 
+    /// Enemy team color filter (kBlue: class 0 only, kRed: class 1 only, kAny: both).
+    EnemyColorFilter enemy_color = EnemyColorFilter::kAny;
+
     /// Per-class minimum confidence thresholds.
     float base_min_score = 0.35f;
     float light_min_score = 0.30f;
@@ -64,6 +77,9 @@ struct YoloGateConfig {
     float base_expand_ratio = 0.15f;
     float light_expand_ratio = 0.35f;
 
+    /// Extra pixel padding per (rad/s * delay_s * fx) of gyro angular motion during YOLO latency.
+    float gyro_expand_scale = 0.25f;
+
     /// Minimum pixel padding added around each expanded YOLO box.
     float min_pad_px = 24.0f;
 
@@ -71,9 +87,9 @@ struct YoloGateConfig {
     /// restrict scanning to the Kalman ROI instead of dropping immediately.
     bool allow_tracker_fallback_when_stale = true;
 
-    /// If true (and enabled == true), never acquire a brand-new track outside a fresh YOLO box.
-    /// Strongly suppresses distant false green reflections when target is not yet in view.
-    bool require_yolo_for_acquire = true;
+    /// Dual-track relay default (false): peer traditional green-beacon track can acquire at 20m
+    /// when YOLO has 0 boxes; once YOLO confirms a box at <14m, tracker cleanly hands off to it.
+    bool require_yolo_for_acquire = false;
 };
 
 /// Parameters describing how VPSS Ch1 resized/letterboxed the camera frame for YOLO input.
@@ -93,9 +109,12 @@ YoloBox map_yolo_box_to_camera(float x0_in, float y0_in, float x1_in, float y1_i
                                const LetterboxTransform& tf);
 
 /// Expand a camera-space YoloBox into an integer BBox clamped to [active_x0, active_x1) x [0, img_h).
+/// Optional gyro latency compensation shifts the box by (shift_u_px, shift_v_px) and adds extra_pad_px.
 BBox expand_yolo_box_to_bbox(const YoloBox& box,
                              const YoloGateConfig& cfg,
-                             int active_x0, int active_x1, int img_h);
+                             int active_x0, int active_x1, int img_h,
+                             float shift_u_px = 0.0f, float shift_v_px = 0.0f,
+                             float extra_pad_px = 0.0f);
 
 /// Thread-safe double-buffered mailbox between the 30..60Hz TPU YOLO thread and 80Hz CPU thread.
 class YoloGateBuffer {

@@ -503,6 +503,22 @@ def run_once(argv=None):
         bs_cfg=random_options.get('base_slider',{}) if random_options else {}
         base_slider_moving=False;slider_x=0.0;slider_dir=1.0
         slider_speed=0.465;slider_limit=float(bs_cfg.get('limit_m',0.28));last_slider_t=time.perf_counter()
+        team_is_blue=True
+        team_led_gids=[]
+        for _g in range(m.ngeom):
+            _gn=mujoco.mj_id2name(m,mujoco.mjtObj.mjOBJ_GEOM,_g) or ''
+            if _gn.startswith(('field_base_slider_color_','field_base_static_color_','field_outpost_color_')):
+                _mid=int(m.geom_matid[_g])
+                _rgba=m.mat_rgba[_mid] if _mid>=0 else m.geom_rgba[_g]
+                if (_rgba[2]>0.7 and _rgba[0]<0.35 and _rgba[1]<0.65) or (_rgba[0]>0.7 and _rgba[1]<0.25 and _rgba[2]<0.25):
+                    team_led_gids.append(_g)
+        def _apply_team_color(is_blue:bool):
+            col=np.array([0.06,0.45,1.0,1.0],dtype=np.float32) if is_blue else np.array([1.0,0.06,0.06,1.0],dtype=np.float32)
+            for _g in team_led_gids:
+                m.geom_rgba[_g]=col
+                _mid=int(m.geom_matid[_g])
+                if _mid>=0:
+                    m.mat_rgba[_mid]=col
         if slider_mid>=0 and args.target_mode=='base' and bool(bs_cfg.get('randomize_on_reset',True)):
             slider_x=float(np.random.default_rng(int(args.seed)+7711).uniform(-slider_limit,slider_limit))
             d.mocap_pos[slider_mid,0]=slider_x0+slider_x
@@ -531,6 +547,11 @@ def run_once(argv=None):
                 elif key==66:
                     base_slider_moving=not base_slider_moving;last_slider_t=time.perf_counter()
                     print(f'[BASE SLIDER] {"ON" if base_slider_moving else "PAUSED"} (x={slider_x*100:+.1f}cm, v={slider_speed:.2f}m/s, range=±{slider_limit*100:.0f}cm)',flush=True)
+                elif key==67:
+                    team_is_blue=not team_is_blue
+                    with viewer.lock():
+                        _apply_team_color(team_is_blue)
+                    print(f'[TEAM LED] Switched to {"BLUE (蓝方)" if team_is_blue else "RED (红方)"} ({len(team_led_gids)} strips)',flush=True)
                 elif key in (49,50,51,52,53,54,321,322,323,324,325,326):
                     with viewer.lock():
                         viewer.opt.geomgroup[:2]=1;viewer.opt.geomgroup[2:]=0

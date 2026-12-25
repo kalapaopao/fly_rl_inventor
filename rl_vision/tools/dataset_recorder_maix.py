@@ -46,7 +46,7 @@ def parse_args() -> argparse.Namespace:
                    help="Center horizontal crop width matching front_camera.json (0 = no crop)")
     p.add_argument("--fps", type=int, default=30, help="Camera capture FPS")
     p.add_argument("--save-hz", type=float, default=5.0, help="Keyframe save rate in Hz")
-    p.add_argument("--exposure-us", type=int, default=3000,
+    p.add_argument("--exposure-us", type=int, default=1500,
                    help="Manual exposure in microseconds (<=0 keeps auto exposure)")
     p.add_argument("--gain", type=int, default=-1, help="Manual analog gain if >=0")
     p.add_argument("--duration", type=float, default=60.0, help="Recording duration in seconds (0 = Ctrl+C)")

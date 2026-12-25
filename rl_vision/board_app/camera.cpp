@@ -670,7 +670,7 @@ int main(int argc, char** argv) {
         !env_u32("RECORD80_AUTO_AGAIN_MAX", 0, 0, 16384, auto_again) ||
         !env_u32("RECORD80_AUTO_DGAIN_MAX", 0, 0, 4096, auto_dgain) ||
         !env_u32("RECORD80_AUTO_ISPGAIN_MAX", 0, 0, 4096, auto_ispgain) ||
-        !env_u32("RECORD80_MANUAL_EXP_US", 2500, 100, 10000, manual_exp) ||
+        !env_u32("RECORD80_MANUAL_EXP_US", 1500, 100, 10000, manual_exp) ||
         !env_u32("RECORD80_MANUAL_AGAIN", 2048, 1024, 16384, manual_again) ||
         !env_u32("RECORD80_MANUAL_DGAIN", 1024, 1024, 4096, manual_dgain) ||
         !env_u32("RECORD80_MANUAL_ISPGAIN", 1024, 1024, 4096, manual_ispgain)) {
@@ -725,6 +725,18 @@ int main(int argc, char** argv) {
     vcfg.detector.yuv_chroma_excess_min = static_cast<int>(yuv_chroma_excess_min);
     vcfg.detector.enable_white_core_fusion = white_core_fusion;
     vcfg.yolo_gate.enabled = g_yolo_gate_on;
+    const char* yolo_color_env = getenv("YOLO_ENEMY_COLOR");
+    if (yolo_color_env) {
+        if (!strcmp(yolo_color_env, "blue")) vcfg.yolo_gate.enemy_color = rl_vision::EnemyColorFilter::kBlue;
+        else if (!strcmp(yolo_color_env, "red")) vcfg.yolo_gate.enemy_color = rl_vision::EnemyColorFilter::kRed;
+        else vcfg.yolo_gate.enemy_color = rl_vision::EnemyColorFilter::kAny;
+    }
+    const char* yolo_model_env = getenv("YOLO_MODEL_PATH");
+    if (g_yolo_gate_on) {
+        printf("YOLO_GATE_CFG model=%s enemy=%s\n",
+               yolo_model_env ? yolo_model_env : "(none)",
+               yolo_color_env ? yolo_color_env : "any");
+    }
     if (policy.is_loaded()) {
         vcfg.invert_180 = policy.meta().invert_180;
         vcfg.cam_pitch_nom_deg = policy.meta().cam_pitch_nom_deg;
@@ -760,7 +772,8 @@ int main(int argc, char** argv) {
     static const char* kVisHeader =
         "nano_us,frame_id,tx_seq,on_rail,vis_us,rl_us,det,locked,u_px,v_px,r_px,area_px,core_px,"
         "dx,dy,vdx,vdy,r_norm,age_norm,t_air_norm,drag_ema,lam_dot_x,lam_dot_y,vis_r_dot,plate_dx,plate_dy,"
-        "outer_x,outer_y,act_p,act_y,act_r,act_w,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3\n";
+        "outer_x,outer_y,act_p,act_y,act_r,act_w,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3,"
+        "yolo_fps,yolo_ms,yolo_boxes,yolo_max_conf,yolo_verified,target_switched\n";
 
     auto start_recording_session = [&](double t_now, const char* prefix, const std::string& fixed_dir = "") {
         mkdir(flight_log_root, 0755);
@@ -1153,6 +1166,7 @@ int main(int argc, char** argv) {
             if (uart.has_mcu()) {
                 imu = rl_vision::mcu_payload_to_imu(uart.last_mcu());
                 on_rail = ((uart.last_mcu().flags & 0x01u) != 0);
+                vision.update_gyro_hint(imu.gyro_rad_s[0], imu.gyro_rad_s[1], imu.gyro_rad_s[2]);
             } else {
                 imu.g_body[1] = -1.0f;  // base_link level upright (+Y up -> gravity along -Y)
             }
@@ -1179,11 +1193,13 @@ int main(int argc, char** argv) {
 
             if (flight_log_enable) {
                 const auto mem = vision.current_outer_memory();
-                char row[384];
+                const float yolo_fps_est = (last_vout.yolo_infer_ms > 0.1f) ? (1000.0f / last_vout.yolo_infer_ms) : 0.0f;
+                char row[512];
                 const int n = snprintf(row, sizeof(row),
                     "%llu,%lu,%u,%d,%.0f,%.0f,%d,%d,%.2f,%.2f,%.2f,%d,%d,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-                    "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
+                    "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,"
+                    "%.1f,%.2f,%d,%.3f,%d,%d\n",
                     static_cast<unsigned long long>(t_us), count, static_cast<unsigned>(cmd_seq), on_rail ? 1 : 0,
                     last_vis_us, rl_dt_ms * 1000.0,
                     last_vout.detection.detected ? 1 : 0, last_vout.track.locked ? 1 : 0,
@@ -1196,7 +1212,9 @@ int main(int argc, char** argv) {
                     last_rout.outer_cmd_norm[0], last_rout.outer_cmd_norm[1],
                     last_rout.inner_act_4dof[0], last_rout.inner_act_4dof[1],
                     last_rout.inner_act_4dof[2], last_rout.inner_act_4dof[3],
-                    last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3]);
+                    last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3],
+                    yolo_fps_est, last_vout.yolo_infer_ms, last_vout.yolo_boxes, last_vout.yolo_max_conf,
+                    last_vout.track.yolo_verified ? 1 : 0, last_vout.track.target_switched ? 1 : 0);
                 if (n > 0) {
                     if (vis_csv) {
                         fwrite(row, 1, static_cast<size_t>(n), vis_csv);

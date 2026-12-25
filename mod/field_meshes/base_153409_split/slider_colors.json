@@ -62,13 +62,13 @@
   {
     "file": "slider_13.stl",
     "rgba": [
+      0.06,
+      0.45,
       1.0,
-      0.0,
-      0.0,
       1.0
     ],
     "faces": 978,
-    "emission": 0.2
+    "emission": 0.9
   },
   {
     "file": "slider_16.stl",

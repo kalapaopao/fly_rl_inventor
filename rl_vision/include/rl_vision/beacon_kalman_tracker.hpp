@@ -18,13 +18,17 @@ struct TrackerConfig {
     float gate_px_per_sec = 900.0f;      // Gate expansion per second of dropout
     int max_coast_frames = 8;            // Max consecutive missed frames before dropping lock
     float max_coast_time_s = 0.15f;      // Max dropout time before dropping lock
+    int acquire_confirm_frames = 2;      // Consecutive consistent frames for initial lock (anti-flash)
     int reacquire_confirm_frames = 2;    // Consecutive consistent frames to accept a jumped target
+    float yolo_high_conf_override = 0.75f; // High-conf YOLO box (>=0.75) may override unverified blob immediately; lower conf needs 2 consecutive frames
 };
 
 /// Filtered tracker output for each frame.
 struct TrackState {
     bool locked = false;          // True when tracker has a valid active lock (including brief coast)
     bool raw_detected = false;    // True ONLY when detector matched a measurement this frame
+    bool yolo_verified = false;   // True once current track has been verified by a YOLO target box
+    bool target_switched = false; // True on the exact frame the tracker cleanly switched to a new target
     float u_px = 0.0f;            // Filtered pixel X
     float v_px = 0.0f;            // Filtered pixel Y
     float vu_px_s = 0.0f;         // Filtered pixel velocity X (px/s)
@@ -49,7 +53,9 @@ public:
     SearchPrior make_search_prior(double timestamp_s) const;
 
     /// Update tracker with a new detector result at monotonic timestamp `timestamp_s`.
-    TrackState update(const DetectionResult& det, double timestamp_s);
+    /// Set `yolo_verified=true` when the detection came from inside a team-matched YOLO gate box.
+    TrackState update(const DetectionResult& det, double timestamp_s,
+                      bool yolo_verified = false, float yolo_conf = 0.0f);
 
     const TrackState& state() const { return state_; }
 
@@ -66,7 +72,7 @@ private:
         void update(float meas, float r_var);
     };
 
-    void init_lock(const DetectionResult& det, double timestamp_s);
+    void init_lock(const DetectionResult& det, double timestamp_s, bool yolo_verified, bool switched);
 
     TrackerConfig cfg_;
     AxisKF kf_u_{};

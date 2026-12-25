@@ -471,24 +471,24 @@ def field_installations_block():
                 sl_groups = json.load(sf)
             for index, group in enumerate(st_groups):
                 rgba = " ".join(str(value) for value in group["rgba"])
-                material_attr = f' material="{name}_static_color_{index}_mat"' if 'emission' in group else ''
+                vis_attr = f' material="{name}_static_color_{index}_mat"' if 'emission' in group else f' rgba="{rgba}"'
                 color_geoms.append(f'<geom name="{name}_static_color_{index}" type="mesh" '
-                                   f'mesh="{name}_static_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                   f'mesh="{name}_static_color_{index}"{euler_attr}{vis_attr} '
                                    'contype="0" conaffinity="0" group="1"/>')
             for index, group in enumerate(sl_groups):
                 rgba = " ".join(str(value) for value in group["rgba"])
-                material_attr = f' material="{name}_slider_color_{index}_mat"' if 'emission' in group else ''
+                vis_attr = f' material="{name}_slider_color_{index}_mat"' if 'emission' in group else f' rgba="{rgba}"'
                 slider_color_geoms.append(f'<geom name="{name}_slider_color_{index}" type="mesh" '
-                                          f'mesh="{name}_slider_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                          f'mesh="{name}_slider_color_{index}"{euler_attr}{vis_attr} '
                                           'contype="0" conaffinity="0" group="1"/>')
             groups = st_groups
         else:
             groups = load_color_groups(spec)
             for index, group in enumerate(groups):
                 rgba = " ".join(str(value) for value in group["rgba"])
-                material_attr = f' material="{name}_color_{index}_mat"' if 'emission' in group else ''
+                vis_attr = f' material="{name}_color_{index}_mat"' if 'emission' in group else f' rgba="{rgba}"'
                 color_geoms.append(f'<geom name="{name}_color_{index}" type="mesh" '
-                                   f'mesh="{name}_color_{index}"{euler_attr} rgba="{rgba}"{material_attr} '
+                                   f'mesh="{name}_color_{index}"{euler_attr}{vis_attr} '
                                    'contype="0" conaffinity="0" group="1"/>')
         visual_material = "" if groups else f' material="{spec["material"]}"'
         visibility = ' rgba="0 0 0 0"' if groups else ""
