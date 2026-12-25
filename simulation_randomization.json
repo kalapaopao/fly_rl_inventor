@@ -6,7 +6,7 @@
     "panel_hz": 10.0
   },
   "base_slider": {
-    "speed_m_s": 0.465,
+    "randomize_on_reset": true,
     "limit_m": 0.28
   },
   "landing_zone": {

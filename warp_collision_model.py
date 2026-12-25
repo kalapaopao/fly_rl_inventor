@@ -165,7 +165,8 @@ def build_warp_collision_xml(full: mujoco.MjModel) -> str:
         bname = m.body(b).name
         pos = m.body_pos[b]
         quat = m.body_quat[b]
-        lines.append(f'{indent}<body name="{bname}" pos="{_f(pos)}" quat="{_f(quat)}">')
+        mocap_attr = ' mocap="true"' if int(m.body_mocapid[b]) >= 0 else ""
+        lines.append(f'{indent}<body name="{bname}"{mocap_attr} pos="{_f(pos)}" quat="{_f(quat)}">')
         # preserve inertial exactly (MuJoCo uses <inertial> instead of geom-derived inertia)
         mass = float(m.body_mass[b])
         inertia = np.asarray(m.body_inertia[b], dtype=float)

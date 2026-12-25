@@ -155,7 +155,7 @@ def _sensors_1ms_kernel(
     # Vision params & state
     cam_pos_b: wp.vec3,
     R_cam_in_body: wp.array(dtype=wp.mat33),
-    green_world: wp.vec3,
+    green_world_b: wp.array(dtype=wp.vec3),
     cam_cx: float,
     cam_cy: float,
     cam_fx: float,
@@ -188,7 +188,7 @@ def _sensors_1ms_kernel(
     vis_age_norm: wp.array(dtype=float),
     # Nose-tip & red-zone
     nose_off_b: wp.vec3,
-    landing_target_world: wp.vec3,
+    landing_target_world_b: wp.array(dtype=wp.vec3),
     min_dist: wp.array(dtype=float),
     closest_rel_xyz: wp.array(dtype=wp.vec3),
     entered_red_zone: wp.array(dtype=wp.uint8),
@@ -276,7 +276,7 @@ def _sensors_1ms_kernel(
     if cap_mask:
         cam_pos_w = x_base_now + R_now * cam_pos_b
         R_cam_w = R_now * R_cam_in_body[b]
-        rel_cam = wp.transpose(R_cam_w) * (green_world - cam_pos_w)
+        rel_cam = wp.transpose(R_cam_w) * (green_world_b[b] - cam_pos_w)
         depth = -rel_cam[2]
         safe_d = wp.max(depth, 0.3)
         u = cam_cx + cam_fx * (rel_cam[0] / safe_d)
@@ -346,17 +346,18 @@ def _sensors_1ms_kernel(
 
     # ---- 3. 1 kHz nose-tip closest approach & red-zone entry ----
     if is_free:
+        lt_b = landing_target_world_b[b]
         nose_sub = x_base_now + R_now * nose_off_b
-        rel_sub = nose_sub - landing_target_world
+        rel_sub = nose_sub - lt_b
         d_sub = wp.length(rel_sub)
         if d_sub < min_dist[b]:
             min_dist[b] = d_sub
             closest_rel_xyz[b] = rel_sub
         if (
-            wp.abs(nose_sub[0] - landing_target_world[0]) <= 0.48
-            and wp.abs(nose_sub[1] - (landing_target_world[1] + 0.03)) <= 0.16
-            and nose_sub[2] >= 0.87
-            and nose_sub[2] <= 1.25
+            wp.abs(nose_sub[0] - lt_b[0]) <= 0.48
+            and wp.abs(nose_sub[1] - (lt_b[1] + 0.03)) <= 0.16
+            and nose_sub[2] >= (lt_b[2] - 0.25)
+            and nose_sub[2] <= (lt_b[2] + 0.13)
         ):
             entered_red_zone[b] = wp.uint8(1)
 
@@ -467,7 +468,7 @@ class WarpSubstepKernels:
                 wp.from_torch(e.last_g_body, dtype=wp.vec3),
                 self.cam_pos_b,
                 wp.from_torch(e.R_cam_in_body, dtype=wp.mat33),
-                self.green_world,
+                wp.from_torch(e.green_world_b, dtype=wp.vec3),
                 float(e.cam_cx), float(e.cam_cy), float(e.cam_fx), float(e.cam_fy),
                 float(e.cam_w), float(e.cam_h), float(e.target_radius_m),
                 float(e.camera_period_s), float(e.vision_tx_period_s),
@@ -493,7 +494,7 @@ class WarpSubstepKernels:
                 wp.from_torch(e.vis_prev_valid_dxy, dtype=wp.vec2),
                 wp.from_torch(e.vis_age_norm, dtype=wp.float32),
                 self.nose_off_b,
-                self.landing_target_world,
+                wp.from_torch(e.landing_target_world_b, dtype=wp.vec3),
                 wp.from_torch(e.min_dist, dtype=wp.float32),
                 wp.from_torch(e.closest_rel_xyz, dtype=wp.vec3),
                 wp.from_torch(e.entered_red_zone.view(torch.uint8), dtype=wp.uint8),

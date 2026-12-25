@@ -361,11 +361,18 @@ def run_once(argv=None):
             green_sid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_SITE,'base_green_light_center')
             plate_gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'base_landing_plate')
         # Live 50 Hz RL reward breakdown tracker (exact same formula as DartGlideEnv.compute_reward)
-        tgt_pos_w=(d.geom_xpos[plate_gid]+np.array([0.,0.,0.08])) if plate_gid>=0 else (d.site_xpos[green_sid]+np.array([0.,0.10,0.16]) if green_sid>=0 else np.array([0.,25.,1.2]))
-        plate_pos_w=d.geom_xpos[plate_gid] if plate_gid>=0 else tgt_pos_w-np.array([0.,0.,0.08])
+        def _live_target_pts():
+            if plate_gid>=0:
+                pp=d.geom_xpos[plate_gid].copy()
+                return pp+np.array([0.,0.,0.08]),pp
+            tp=(d.site_xpos[green_sid]+np.array([0.,0.10,0.16])) if green_sid>=0 else np.array([0.,25.,1.2])
+            return tp,tp-np.array([0.,0.,0.08])
+        tgt_pos_w,plate_pos_w=_live_target_pts()
         rew_state=dict(next_t=0.02,prev_d=None,min_d=99.0,min_d_plate=99.0,min_plate_z=99.0,entered_red=False,prev_act=np.zeros(4),term_done=False,
                        prog=0.0,align=0.0,vis=0.0,stab=0.0,smooth=0.0,term=0.0,total=0.0)
         def reset_rew():
+            nonlocal tgt_pos_w,plate_pos_w
+            tgt_pos_w,plate_pos_w=_live_target_pts()
             R0=d.xmat[body].reshape(3,3)
             p0=d.xpos[body]+R0@np.array([0.,0.,-0.095])
             d0=float(np.linalg.norm(p0-tgt_pos_w))
@@ -373,9 +380,11 @@ def run_once(argv=None):
                              min_plate_z=float(p0[2]),entered_red=False,prev_act=np.zeros(4),term_done=False,
                              prog=0.0,align=0.0,vis=0.0,stab=0.0,smooth=0.0,term=0.0,total=0.0)
         def update_rew():
+            nonlocal tgt_pos_w,plate_pos_w
             t_s=float(d.time)
             if session.phase=='READY' or rew_state['term_done']:
                 return
+            tgt_pos_w,plate_pos_w=_live_target_pts()
             R_b=d.xmat[body].reshape(3,3)
             pos=d.xpos[body]+R_b@np.array([0.,0.,-0.095])
             dist=float(np.linalg.norm(pos-tgt_pos_w))
@@ -493,7 +502,13 @@ def run_once(argv=None):
         slider_x0=float(m.body_pos[slider_bid,0]) if slider_bid>=0 else 0.0
         bs_cfg=random_options.get('base_slider',{}) if random_options else {}
         base_slider_moving=False;slider_x=0.0;slider_dir=1.0
-        slider_speed=float(bs_cfg.get('speed_m_s',0.465));slider_limit=float(bs_cfg.get('limit_m',0.28));last_slider_t=time.perf_counter()
+        slider_speed=0.465;slider_limit=float(bs_cfg.get('limit_m',0.28));last_slider_t=time.perf_counter()
+        if slider_mid>=0 and args.target_mode=='base' and bool(bs_cfg.get('randomize_on_reset',True)):
+            slider_x=float(np.random.default_rng(int(args.seed)+7711).uniform(-slider_limit,slider_limit))
+            d.mocap_pos[slider_mid,0]=slider_x0+slider_x
+            mujoco.mj_forward(m,d)
+            reset_rew()
+            print(f'[BASE SLIDER] Random fixed pos x={slider_x*100:+.1f}cm (range=±{slider_limit*100:.0f}cm; press B to toggle slide)',flush=True)
         sync_times=deque(maxlen=120);region_count=None
         while viewer.is_running():
             while events:

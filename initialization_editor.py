@@ -52,7 +52,7 @@ LABELS=dict(launch_speed='弹射初速度与行程',value_m_s='固定初速度 m
  distance_matched='距离自适应初速',ref_radius_m='标定基准半径 m',ref_speed_m_s='标定基准初速 m/s',slope_m_s_per_m='初速距离斜率 (m/s)/m',scatter_m_s='初速随机散布 ±m/s',
  servo_link='舵机与串口链路参数',angle_limit_deg='舵角限幅 °',servo_rate_deg_s='舵机转速 °/s',servo_lag_ms='舵机一阶滞后 ms',link_delay_ms='串口延迟 ms',link_jitter_ms='串口抖动 ms',corrupt_probability='误码丢包率',watchdog_ms='失联看门狗 ms',imu_delay_ms='IMU上行延迟 ms',
  launch_rail='0.5m 发射滑轨机构',invert_ship_180='飞船倒挂180°发射',rail_length_m='滑轨长度 m',slider_mass_kg='滑块质量 kg',rail_friction_mu='滑轨摩擦系数',hook_pos_body_m='挂钩机体系坐标 m',hook_tip_off_gain='离轨抬头扰动增益',
- base_slider='基地顶部滑块移动（B键开关）',speed_m_s='往返移动速度 m/s（默认0.465，极限0.93）',limit_m='单侧最大行程 m（规则±0.28）',
+ base_slider='基地顶部滑块（随机固定靶）',randomize_on_reset='启用横梁随机固定位置（每次重置随机）',limit_m='横梁单侧最大行程 m（规则±0.28）',
  landing_zone='🎯 目标落点D形散布区（最高优先级）',radius_m='落点散布区半径 R (m)',front_flat_ratio='正面平切比例（默认2/3=1.0m）',auto_link_launch_params='改半径时自动联动朝向与初速散布')
 
 

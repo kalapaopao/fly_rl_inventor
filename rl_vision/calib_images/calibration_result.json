@@ -1,0 +1,29 @@
+{
+  "ok": true,
+  "note": "Combined high-precision calibration from 2 sessions (28/30 + 25/30 = 53/60 valid images, outliers >1.0px removed)",
+  "image_size": [
+    1280,
+    720
+  ],
+  "valid_images": 53,
+  "total_images": 60,
+  "pattern_inner_corners": [
+    11,
+    8
+  ],
+  "square_mm": 25.0,
+  "rms_reproj_error_px": 0.2483,
+  "fx": 755.35,
+  "fy": 755.42,
+  "cx": 660.32,
+  "cy": 372.19,
+  "hfov_deg": 80.55,
+  "vfov_deg": 50.98,
+  "dist_coeffs": [
+    -0.00361,
+    0.02598,
+    -0.00059,
+    0.00069,
+    -0.03983
+  ]
+}

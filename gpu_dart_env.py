@@ -513,9 +513,16 @@ class GpuDartVecEnv:
         self.nose_offset_b = _t([0.0, 0.0, -0.095])            # (3,)
         self.target_mode = str(target_mode).strip().lower()
         self.base_anchor_world = _t(ref["target_world"])       # (3,) fixed base anchor for launch sector sampling
-        self.green_world = _t(ref["green_world"])              # (3,)
-        self.landing_target_world = _t(ref["landing_target_world"])  # (3,) exact target landing plate center
-        self.target_world = _t(ref["target_world"])                  # (3,) +8cm aim funnel above plate
+        self.green_world = _t(ref["green_world"])              # (3,) nominal target green LED
+        self.landing_target_world = _t(ref["landing_target_world"])  # (3,) nominal target landing plate center
+        self.target_world = _t(ref["target_world"])                  # (3,) nominal +8cm aim funnel above plate
+        self.base_slider_x = torch.zeros(self.num_envs, device=self.device, dtype=self.dtype)    # per-world crossbar offset in [-limit_m, +limit_m]
+        self.green_world_b = self.green_world.unsqueeze(0).expand(self.num_envs, 3).clone()
+        self.landing_target_world_b = self.landing_target_world.unsqueeze(0).expand(self.num_envs, 3).clone()
+        self.target_world_b = self.target_world.unsqueeze(0).expand(self.num_envs, 3).clone()
+        self._warp_base_slider_mid = -1
+        self._base_slider_x0 = 0.0
+        self._wmocap_pos = None
         self.floor_z = float(ref.get("floor_z", 0.0))
         self.floor_contact_margin = 0.001
 
@@ -839,6 +846,12 @@ class GpuDartVecEnv:
                 else:
                     g_out = p_out + np.array([0.0, -0.0977, -0.0740], dtype=np.float32)
                 self.green_world = torch.as_tensor(g_out, device=self.device, dtype=self.dtype)
+        self.green_world_b.copy_(self.green_world.unsqueeze(0).expand(self.num_envs, 3))
+        self.landing_target_world_b.copy_(self.landing_target_world.unsqueeze(0).expand(self.num_envs, 3))
+        self.target_world_b.copy_(self.target_world.unsqueeze(0).expand(self.num_envs, 3))
+        bs_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "field_base_slider")
+        self._warp_base_slider_mid = int(mjm.body_mocapid[bs_bid]) if bs_bid >= 0 else -1
+        self._base_slider_x0 = float(mjm.body_pos[bs_bid, 0]) if bs_bid >= 0 else 0.0
         self._warp_floor_gid = int(mjm.geom("floor").id)
         upper_mask = torch.zeros(ngeom, dtype=torch.bool, device=self.device)
         for n in ("base_upper_housing", "base_upper_wing_left", "base_upper_wing_right", "outpost_upper_housing"):
@@ -880,6 +893,7 @@ class GpuDartVecEnv:
         self._wcontact_geom = wp.to_torch(wd.contact.geom)
         self._wcontact_worldid = wp.to_torch(wd.contact.worldid)
         self._wnacon = wp.to_torch(wd.nacon)
+        self._wmocap_pos = wp.to_torch(wd.mocap_pos) if (self._warp_base_slider_mid >= 0 and hasattr(wd, "mocap_pos")) else None
         # Persistent/kinematic state to restore for worlds already terminated
         # inside the current control step. Solver scratch/contact buffers are
         # batch-wide and are recomputed; their dead-world entries are not used.
@@ -939,6 +953,8 @@ class GpuDartVecEnv:
         self._warp_first_contact_time[ids] = -1.0
         self._warp_first_contact_code[ids] = 0
         self._warp_first_contact_other[ids] = -1
+        if self._wmocap_pos is not None and self._warp_base_slider_mid >= 0:
+            self._wmocap_pos[ids, self._warp_base_slider_mid, 0] = self._base_slider_x0 + self.base_slider_x[ids]
 
     @torch.no_grad()
     def _warp_sync_from_state(self):
@@ -1608,9 +1624,24 @@ class GpuDartVecEnv:
         self.vis_r_norm[env_ids] = 0.0
         self.vis_age_norm[env_ids] = 1.0
 
+        # Per-world Enemy Base crossbar slider fixed position (RM2027 rule: random in [-limit_m, +limit_m])
+        bs_cfg = self.rand_cfg.get("base_slider", {})
+        if self.target_mode == "base" and bool(bs_cfg.get("randomize_on_reset", True)) and dr and cur > 0.0:
+            bs_lim = float(bs_cfg.get("limit_m", 0.28)) * cur
+            dx_slider = (2.0 * torch.rand((n,), device=dev, dtype=dt, generator=self.gen) - 1.0) * bs_lim
+        else:
+            dx_slider = torch.zeros(n, device=dev, dtype=dt)
+        self.base_slider_x[env_ids] = dx_slider
+        self.green_world_b[env_ids] = self.green_world.unsqueeze(0)
+        self.green_world_b[env_ids, 0] = self.green_world[0] + dx_slider
+        self.landing_target_world_b[env_ids] = self.landing_target_world.unsqueeze(0)
+        self.landing_target_world_b[env_ids, 0] = self.landing_target_world[0] + dx_slider
+        self.target_world_b[env_ids] = self.target_world.unsqueeze(0)
+        self.target_world_b[env_ids, 0] = self.target_world[0] + dx_slider
+
         self.prev_action[env_ids] = 0.0
         nose_pos0 = base_pos0 + torch.bmm(R_ship, self.nose_offset_b.view(1, 3, 1).expand(n, 3, 1)).squeeze(-1)
-        rel0 = nose_pos0 - self.landing_target_world.unsqueeze(0)
+        rel0 = nose_pos0 - self.landing_target_world_b[env_ids]
         d0 = rel0.norm(dim=-1)
         self.prev_dist[env_ids] = d0
         self.min_dist[env_ids] = d0
@@ -1968,7 +1999,7 @@ class GpuDartVecEnv:
         n = int(env_ids.numel())
         cam_pos_w = base_pos + torch.bmm(R_bw, self.cam_pos_b.view(1, 3, 1).expand(n, 3, 1)).squeeze(-1)
         R_cam_w = torch.bmm(R_bw, self.R_cam_in_body[env_ids])
-        rel_cam = torch.bmm(R_cam_w.transpose(1, 2), (self.green_world.unsqueeze(0) - cam_pos_w).unsqueeze(-1)).squeeze(-1)
+        rel_cam = torch.bmm(R_cam_w.transpose(1, 2), (self.green_world_b[env_ids] - cam_pos_w).unsqueeze(-1)).squeeze(-1)
         depth = -rel_cam[:, 2]
         in_front = depth > 0.3
         safe_d = depth.clamp(min=0.3)
@@ -2014,7 +2045,7 @@ class GpuDartVecEnv:
 
         cam_pos_w = base_pos + torch.bmm(R_bw, self.cam_pos_exp).squeeze(-1)
         R_cam_w = torch.bmm(R_bw, self.R_cam_in_body)
-        rel_cam = torch.bmm(R_cam_w.transpose(1, 2), (self.green_world.unsqueeze(0) - cam_pos_w).unsqueeze(-1)).squeeze(-1)
+        rel_cam = torch.bmm(R_cam_w.transpose(1, 2), (self.green_world_b - cam_pos_w).unsqueeze(-1)).squeeze(-1)
         depth = -rel_cam[:, 2]
         in_front = depth > 0.3
         safe_d = depth.clamp(min=0.3)
@@ -2109,7 +2140,7 @@ class GpuDartVecEnv:
         x_base = self.x_com - torch.bmm(R_bw, self.c_tot.unsqueeze(-1)).squeeze(-1)
         omega_w = torch.bmm(R_bw, self.omega_b.unsqueeze(-1)).squeeze(-1)
         vel = self.v_com + torch.cross(omega_w, x_base - self.x_com, dim=-1)
-        rel = self.landing_target_world.unsqueeze(0) - x_base
+        rel = self.landing_target_world_b - x_base
         dist = rel.norm(dim=-1)
         spd = vel.norm(dim=-1)
         cos_align = torch.where(spd > 0.5, (vel * rel).sum(dim=-1) / (spd.clamp(min=1e-6) * dist.clamp(min=1e-6)), torch.zeros_like(spd))
@@ -2244,17 +2275,18 @@ class GpuDartVecEnv:
 
         free_now = alive & (~self.rail_on)
         nose_sub = x_base_now + torch.bmm(R_now, self.nose_off_exp).squeeze(-1)
-        rel_sub = nose_sub - self.landing_target_world.unsqueeze(0)
+        rel_sub = nose_sub - self.landing_target_world_b
         d_sub = rel_sub.norm(dim=-1)
         better = free_now & (d_sub < self.min_dist)
         self.min_dist = torch.where(better, d_sub, self.min_dist)
         self.closest_rel_xyz = torch.where(better[:, None], rel_sub, self.closest_rel_xyz)
+        pz = self.landing_target_world[2]
         in_red = (
             free_now
-            & ((nose_sub[:, 0] - self.landing_target_world[0]).abs() <= 0.48)
+            & ((nose_sub[:, 0] - self.landing_target_world_b[:, 0]).abs() <= 0.48)
             & ((nose_sub[:, 1] - (self.landing_target_world[1] + 0.03)).abs() <= 0.16)
-            & (nose_sub[:, 2] >= 0.87)
-            & (nose_sub[:, 2] <= 1.25)
+            & (nose_sub[:, 2] >= (pz - 0.25))
+            & (nose_sub[:, 2] <= (pz + 0.13))
         )
         self.entered_red_zone = self.entered_red_zone | in_red
         return x_base_now, free_now
@@ -2394,7 +2426,7 @@ class GpuDartVecEnv:
         R_end = _quat_to_mat_t(self.q_bw)
         x_base_end = self.x_com - torch.bmm(R_end, self.c_tot.unsqueeze(-1)).squeeze(-1)
         nose_end = x_base_end + torch.bmm(R_end, self.nose_offset_b.view(1, 3, 1).expand(B, 3, 1)).squeeze(-1)
-        rel_end = nose_end - self.landing_target_world.unsqueeze(0)
+        rel_end = nose_end - self.landing_target_world_b
         d_plate_end = rel_end.norm(dim=-1)
         better_end = d_plate_end < self.min_dist
         if self.backend == "warp":
@@ -2403,7 +2435,7 @@ class GpuDartVecEnv:
             better_end = better_end & alive
         self.min_dist = torch.where(better_end, d_plate_end, self.min_dist)
         self.closest_rel_xyz = torch.where(better_end[:, None], rel_end, self.closest_rel_xyz)
-        dist_end = (nose_end - self.target_world.unsqueeze(0)).norm(dim=-1)
+        dist_end = (nose_end - self.target_world_b).norm(dim=-1)
 
         terminated = term_code > 0
         truncated = (~terminated) & (self.sim_time >= self.max_flight_s)
@@ -2414,7 +2446,7 @@ class GpuDartVecEnv:
         omega_w_end = torch.bmm(R_end, self.omega_b.unsqueeze(-1)).squeeze(-1)
         vel_end = self.v_com + torch.cross(omega_w_end, x_base_end - self.x_com, dim=-1)
         spd = vel_end.norm(dim=-1)
-        rel_tgt = self.target_world.unsqueeze(0) - nose_end
+        rel_tgt = self.target_world_b - nose_end
         v_hat = vel_end / spd.clamp(min=1e-6).unsqueeze(-1)
         # Modest gravity-drop lead for descent aiming (~15-20 cm lift without inducing drag/stall)
         t_go = (dist_end / spd.clamp(min=4.0)).clamp(0.0, 0.35)

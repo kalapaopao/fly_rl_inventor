@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "image_size": [
+    1280,
+    720
+  ],
+  "valid_images": 28,
+  "total_images": 28,
+  "pattern_inner_corners": [
+    11,
+    8
+  ],
+  "square_mm": 25.0,
+  "rms_reproj_error_px": 0.2362,
+  "fx": 754.18,
+  "fy": 754.29,
+  "cx": 660.04,
+  "cy": 373.13,
+  "hfov_deg": 80.64,
+  "vfov_deg": 51.03,
+  "dist_coeffs": [
+    -0.002366,
+    0.020944,
+    -0.000256,
+    0.000667,
+    -0.034936
+  ]
+}

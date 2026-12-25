@@ -150,7 +150,11 @@ def main(argv=None):
             slider_mid=int(preview.model.body_mocapid[slider_bid]) if slider_bid>=0 else -1
             slider_x0=float(preview.model.body_pos[slider_bid,0]) if slider_bid>=0 else 0.0
             bs_cfg=preview.env.rand_cfg.get('base_slider',{})
-            base_slider_moving=False;slider_x=0.0;slider_dir=1.0;slider_speed=float(bs_cfg.get('speed_m_s',0.465));slider_limit=float(bs_cfg.get('limit_m',0.28))
+            base_slider_moving=False;slider_x=float(preview.env.base_slider_x[0].item()) if hasattr(preview.env,'base_slider_x') else 0.0
+            slider_dir=1.0;slider_speed=0.465;slider_limit=float(bs_cfg.get('limit_m',0.28))
+            if slider_mid>=0:
+                preview.data.mocap_pos[slider_mid,0]=slider_x0+slider_x
+                mujoco.mj_forward(preview.model,preview.data)
             last_slider_t=time.perf_counter()
             base_green_x0=float(preview.env.green_world[0].item()) if hasattr(preview.env,'green_world') else 0.0
             base_plate_x0=float(preview.env.landing_target_world[0].item()) if hasattr(preview.env,'landing_target_world') else 0.0
@@ -176,6 +180,10 @@ def main(argv=None):
                             next_physics=time.perf_counter()
                         elif key in [ord('R'),ord('r'),ord('N'),ord('n')]:
                             preview.reset(preview.seed+(1 if key in [ord('N'),ord('n')] else 0));running=False;region_count=None
+                            slider_x=float(preview.env.base_slider_x[0].item()) if hasattr(preview.env,'base_slider_x') else 0.0
+                            if slider_mid>=0:
+                                preview.data.mocap_pos[slider_mid,0]=slider_x0+slider_x
+                                mujoco.mj_forward(preview.model,preview.data)
                             with handle.lock():set_camera(handle.cam,preview,view)
                         elif key in [49,50,51,52,53,54]:
                             view=key-48
@@ -207,6 +215,12 @@ def main(argv=None):
                             preview.env.green_world[0]=base_green_x0+slider_x
                             preview.env.landing_target_world[0]=base_plate_x0+slider_x
                             preview.env.target_world[0]=base_target_x0+slider_x
+                            if hasattr(preview.env,'green_world_b'):
+                                preview.env.green_world_b[0,0]=base_green_x0+slider_x
+                                preview.env.landing_target_world_b[0,0]=base_plate_x0+slider_x
+                                preview.env.target_world_b[0,0]=base_target_x0+slider_x
+                            if getattr(preview.env,'_wmocap_pos',None) is not None and getattr(preview.env,'_warp_base_slider_mid',-1)>=0:
+                                preview.env._wmocap_pos[0,preview.env._warp_base_slider_mid,0]=preview.env._base_slider_x0+slider_x
                     else:
                         last_slider_t=start
                     # At most 1 Warp physics step per render frame so B=1 never stalls the UI (eliminates 6x catch-up freeze)

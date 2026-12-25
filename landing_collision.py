@@ -40,10 +40,10 @@ def collision_xml():
     ET.SubElement(holder,'geom',name='base_upper_housing',type='box',pos='0 -0.090 1.020',
                   size='0.120 0.100 0.070',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     # Solid left/right upper crossbar arms (|X| = 0.12..0.48m, Z = 0.95..1.14m, clear of central landing plate)
-    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
-    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
 
 
@@ -55,10 +55,10 @@ def base_static_collision_xml():
     top=c['lower_body_top_m']
     ET.SubElement(holder,'geom',name='base_lower_support',type='box',pos=f'0 0 {top/2}',
                   size=f'0.38 0.38 {top/2}',group='2',contype='1',conaffinity='1')
-    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
-    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
 
 
@@ -111,10 +111,10 @@ def base_static_collision_xml():
     top=c['lower_body_top_m']
     ET.SubElement(holder,'geom',name='base_lower_support',type='box',pos=f'0 0 {top/2}',
                   size=f'0.38 0.38 {top/2}',group='2',contype='1',conaffinity='1')
-    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
-    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.055 1.045',
-                  size='0.180 0.100 0.095',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_left',type='box',pos='-0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
+    ET.SubElement(holder,'geom',name='base_upper_wing_right',type='box',pos='0.300 -0.040 0.985',
+                  size='0.180 0.060 0.035',group='2',rgba='0.2 0.2 0.2 0.35',contype='1',conaffinity='1')
     return ''.join(ET.tostring(node,encoding='unicode') for node in holder)
 
 

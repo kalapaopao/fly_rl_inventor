@@ -268,12 +268,26 @@ class RlPolicyFlightLoop:
         j_id = int(m.body_jntadr[self._body_id])
         self._dof_adr = int(m.jnt_dofadr[j_id]) if j_id >= 0 else 0
         self._prev_v_origin = d.qvel[self._dof_adr : self._dof_adr + 3].copy()
-        sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "base_green_light_center")
+        is_outpost = "outpost" in str(getattr(self, "run_dir", "")).lower()
+        try:
+            st_p = Path(getattr(self, "run_dir", "")) / "train_state.json"
+            if st_p.exists():
+                import json as _json
+                if str(_json.loads(st_p.read_text(encoding="utf-8")).get("target_mode", "")).lower() == "outpost":
+                    is_outpost = True
+        except Exception:
+            pass
+        site_name = "outpost_green_light" if is_outpost else "base_green_light_center"
+        plate_name = "outpost_landing_plate" if is_outpost else "base_landing_plate"
+        sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, site_name)
         if sid >= 0:
             self._green_world = d.site_xpos[sid].copy()
         else:
-            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "base_landing_plate")
-            self._green_world = d.geom_xpos[gid].copy() if gid >= 0 else np.array([0.0, 12.0, 1.5])
+            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, plate_name)
+            if gid >= 0:
+                self._green_world = d.geom_xpos[gid].copy() + (np.array([0.0, -0.0977, -0.0740]) if is_outpost else np.zeros(3))
+            else:
+                self._green_world = np.array([0.0, 12.0, 1.5])
         self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "rail_slider_slide")
         if self._rail_slider_id < 0:
             self._rail_slider_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "launch_rail_slider_slide")
