@@ -637,7 +637,7 @@ int main(int argc, char** argv) {
     bool trigger_mode = true;
     unsigned trigger_cooldown_s = 5;
     unsigned max_record_s = 30;
-    unsigned uart_baud = 115200, uart_rate_hz = 50;
+    unsigned uart_baud = 460800, uart_rate_hz = 50;
     const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
     const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
     const char* flight_log_root = getenv("FLIGHT_LOG_ROOT") ? getenv("FLIGHT_LOG_ROOT") : "/root/rl_vision_deploy/flight_logs";
@@ -647,7 +647,7 @@ int main(int argc, char** argv) {
         !env_flag("TRIGGER_MODE", true, trigger_mode) ||
         !env_u32("TRIGGER_COOLDOWN_S", 5, 0, 3600, trigger_cooldown_s) ||
         !env_u32("MAX_RECORD_S", 30, 3, 600, max_record_s) ||
-        !env_u32("UART_BAUD", 115200, 9600, 4000000, uart_baud) ||
+        !env_u32("UART_BAUD", 460800, 9600, 4000000, uart_baud) ||
         !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
         fprintf(stderr, "Invalid UART env parameter\n");
         return 2;

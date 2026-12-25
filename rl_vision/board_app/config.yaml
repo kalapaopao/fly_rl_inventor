@@ -73,8 +73,8 @@ rl_model: best_hier_v3.rlp
 # ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32）与触发式黑匣子落盘 ----
 uart_enable: true
 uart_device: /dev/ttyS1
-# 与电控波特率一致即可（支持 115200 / 230400 / 460800 / 921600）
-uart_baud: 115200
+# 与电控波特率一致即可（推荐 460800：58B 上行仅 1.26ms、28B 下行仅 0.61ms，留足 3 倍余量；支持 115200 / 230400 / 460800 / 921600）
+uart_baud: 460800
 uart_rate_hz: 50
 # true = 触发期间把 100Hz STM32 遥测 + 50Hz 视觉/RL + 视频帧时间戳同步落盘到 flight_logs/
 flight_log_enable: true
