@@ -105,7 +105,9 @@ def _train_teacher_for_target(
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     n_steps = 16
-    batch_size = max(4096, n_envs // 2)
+    batch_size = min(8192, max(4096, n_envs // 4))
+    ppo_epochs = 6 if n_envs >= 16384 else 5
+    eval_interval = 15_000_000 if n_envs >= 32768 else 10_000_000
 
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
@@ -134,7 +136,8 @@ def _train_teacher_for_target(
         t_rms.count = 1e6
         net.log_std.data.fill_(math.log(0.18))
         print(f"  [WARM-START TEACHER] Loaded weights from {init_teacher_ckpt}", flush=True)
-    opt = torch.optim.Adam(net.parameters(), lr=1.5e-4 if init_teacher_ckpt else 3e-4, eps=1e-5)
+    base_lr = 1.5e-4 if init_teacher_ckpt else (4e-4 if n_envs >= 16384 else 3e-4)
+    opt = torch.optim.Adam(net.parameters(), lr=base_lr, eps=1e-5)
 
     B, T = n_envs, n_steps
     buf_obs = torch.zeros((T, B, t_dim), device=device)
@@ -161,7 +164,7 @@ def _train_teacher_for_target(
         while num_steps < total_steps:
             it += 1
             frac = min(1.0, num_steps / max(total_steps, 1))
-            lr_now = max(3e-5, 3e-4 * (1.0 - 0.9 * frac))
+            lr_now = max(3e-5, base_lr * (1.0 - 0.9 * frac))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
 
@@ -203,7 +206,7 @@ def _train_teacher_for_target(
             f_adv = buf_adv.reshape(N)
             f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            for _ in range(5):
+            for _ in range(ppo_epochs):
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, batch_size):
                     idx = perm[s : s + batch_size]
@@ -218,7 +221,7 @@ def _train_teacher_for_target(
             with torch.no_grad():
                 net.log_std.clamp_(math.log(0.08), math.log(1.0))
 
-            if (num_steps - last_eval) >= 10_000_000 or num_steps >= total_steps:
+            if (num_steps - last_eval) >= eval_interval or num_steps >= total_steps:
                 last_eval = num_steps
                 ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=200)
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
@@ -234,7 +237,7 @@ def _train_teacher_for_target(
                         teacher_dir, "best", inner_ckpt, net, t_rms, ret_rms,
                         10, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
                     )
-                if ev["hit_rate_pct"] >= 96.0:
+                if ev["hit_rate_pct"] >= 95.5:
                     streak += 1
                     if streak >= 2:
                         print(f"  [Teacher-{target_mode}] Early-stop mastered ({ev['hit_rate_pct']:.1f}%)!", flush=True)
@@ -293,8 +296,11 @@ def _train_student_for_target(
     d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
     d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
 
+    dagger_envs = min(8192, n_envs)
+    dagger_steps_per_round = max(24, (96 * 2048) // dagger_envs)
+    dagger_warmup_steps = max(32, (120 * 2048) // dagger_envs)
     env_d = OuterLoopGuidedEnv(
-        inner_ckpt_path=inner_ckpt, num_envs=2048, device="cuda",
+        inner_ckpt_path=inner_ckpt, num_envs=dagger_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
         seed=301 if target_mode == "base" else 401,
         scene_bundle=scene_bundle, outer_obs_stack=10,
@@ -312,17 +318,17 @@ def _train_student_for_target(
     try:
         # Warm up target-specific actor_rms & critic_rms on current DR environment before filling DAgger buffer
         with torch.no_grad():
-            for _ in range(120):
+            for _ in range(dagger_warmup_steps):
                 actor_rms.update(obs["actor"])
                 critic_rms.update(obs["critic"])
-                obs, _, _, _ = env_d.step(torch.zeros((2048, 2), device=device))
+                obs, _, _, _ = env_d.step(torch.zeros((dagger_envs, 2), device=device))
         obs = env_d.reset_all()
 
         for rnd in range(1, dagger_rounds + 1):
             beta = max(0.0, 0.45 * (1.0 - (rnd - 1) / 18.0))
             net.eval()
             with torch.no_grad():
-                for _ in range(96):
+                for _ in range(dagger_steps_per_round):
                     if rnd <= 15:
                         actor_rms.update(obs["actor"])
                         critic_rms.update(obs["critic"])
@@ -348,7 +354,7 @@ def _train_student_for_target(
                             b_obs[b_ptr:] = oa[f_ids[:f1]].to(torch.float16); b_ta[b_ptr:] = a_target[f_ids[:f1]]; b_aux[b_ptr:] = aux_t[:f1].to(torch.float16)
                             b_obs[:f2] = oa[f_ids[f1:]].to(torch.float16); b_ta[:f2] = a_target[f_ids[f1:]]; b_aux[:f2] = aux_t[f1:].to(torch.float16)
                         b_ptr = (b_ptr + n_add) % max_buf; b_sz = min(max_buf, b_sz + n_add)
-                    use_t = (free_m & (torch.rand(2048, device=device) < beta)).unsqueeze(-1)
+                    use_t = (free_m & (torch.rand(dagger_envs, device=device) < beta)).unsqueeze(-1)
                     obs, _, _, _ = env_d.step(torch.where(use_t, a_target, a_s))
 
             if b_sz > 8192:
@@ -392,9 +398,12 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
-    opt = torch.optim.Adam(net.parameters(), lr=1.8e-4, eps=1e-5)
+    ppo_lr_init = 2.2e-4 if n_envs >= 16384 else 1.8e-4
+    opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
-    ppo_mb = max(4096, n_envs // 2)
+    ppo_mb = min(8192, max(4096, n_envs // 4))
+    ppo_c_epochs = 6 if n_envs >= 16384 else 5
+    ppo_eval_interval = 15_000_000 if n_envs >= 32768 else 10_000_000
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
     buf_oc = torch.zeros((T, B, critic_dim), device=device)
     buf_ta = torch.zeros((T, B, 2), device=device)
@@ -416,7 +425,7 @@ def _train_student_for_target(
         while num_steps < ppo_steps:
             it += 1
             frac = min(1.0, num_steps / max(ppo_steps, 1))
-            lr_now = 1.5e-5 + 0.5 * (1.8e-4 - 1.5e-5) * (1.0 + math.cos(math.pi * frac))
+            lr_now = 1.5e-5 + 0.5 * (ppo_lr_init - 1.5e-5) * (1.0 + math.cos(math.pi * frac))
             bc_now = 0.05 + (0.005 - 0.05) * frac
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
@@ -462,7 +471,7 @@ def _train_student_for_target(
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
             critic_only = it <= 10
-            for _ in range(5):
+            for _ in range(ppo_c_epochs):
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, ppo_mb):
                     idx = perm[s : s + ppo_mb]
@@ -482,7 +491,7 @@ def _train_student_for_target(
             with torch.no_grad():
                 net.log_std.clamp_(math.log(0.06), math.log(0.18))
 
-            if (num_steps - last_eval) >= 10_000_000 or num_steps >= ppo_steps:
+            if (num_steps - last_eval) >= ppo_eval_interval or num_steps >= ppo_steps:
                 last_eval = num_steps
                 ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
@@ -583,7 +592,8 @@ def main():
     md += "| Target | 1,000-Ep Plate Hit | Bldg+Plate | Ground | 3D CEP | Checkpoint |\n| :---: | :---: | :---: | :---: | :---: | :--- |\n"
     for mode, r in results.items():
         md += f"| **{mode.upper()}** | **`{r['hit_rate_pct']:.2f}%`** | `{r['base_hit_rate_pct']:.2f}%` | `{r['ground_rate_pct']:.2f}%` | `{r['median_min_dist_m']*100:.2f} cm` | `{dirs[mode] / 'best_outer_loop.pt'}` |\n"
-    out_md = MODELS_ROOT / f"RM2027_DUAL_SUMMARY_{stamp}.md"
+    tag = "_".join(target_list)
+    out_md = MODELS_ROOT / f"RM2027_DUAL_SUMMARY_{tag}_{stamp}.md"
     out_md.write_text(md, encoding="utf-8")
     print(md, flush=True)
 
