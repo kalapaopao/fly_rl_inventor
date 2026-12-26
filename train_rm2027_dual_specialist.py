@@ -48,11 +48,11 @@ MODELS_ROOT = ROOT / "runs" / "rl_models"
 def _configure_target_speed(env: OuterLoopGuidedEnv, target_mode: str):
     if target_mode == "outpost":
         ls = env.env.rand_cfg["launch_speed"]
-        ls["ref_speed_m_s"] = 14.35
-        ls["value_m_s"] = 14.35
+        ls["ref_speed_m_s"] = 15.0
+        ls["value_m_s"] = 15.0
         sc = float(ls.get("scatter_m_s", 0.22)) * 0.85
         ls["scatter_m_s"] = round(sc, 3)
-        ls["range_m_s"] = [round(14.35 - 2.8 * sc, 2), round(14.35 + 2.8 * sc, 2)]
+        ls["range_m_s"] = [round(15.0 - 2.8 * sc, 2), round(15.0 + 2.8 * sc, 2)]
 
 
 @torch.no_grad()
@@ -97,7 +97,8 @@ def _eval_teacher_mode(
 
 
 def _train_teacher_for_target(
-    teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str, total_steps: int = 160_000_000
+    teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str,
+    total_steps: int = 160_000_000, init_teacher_ckpt: Path | None = None,
 ) -> Path:
     print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps)\n{'='*84}", flush=True)
     teacher_dir.mkdir(parents=True, exist_ok=True)
@@ -116,7 +117,22 @@ def _train_teacher_for_target(
     net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=256).to(device)
     t_rms = TorchRunningMeanStd((t_dim,), device=device)
     ret_rms = TorchRunningMeanStd((), device=device)
-    opt = torch.optim.Adam(net.parameters(), lr=3e-4, eps=1e-5)
+    if init_teacher_ckpt is not None and init_teacher_ckpt.exists():
+        tck = torch.load(str(init_teacher_ckpt), map_location=device, weights_only=False)
+        net.policy_net.load_state_dict(tck["policy_net_state_dict"])
+        net.action_net.load_state_dict(tck["action_net_state_dict"])
+        if "value_net_state_dict" in tck and hasattr(net, "critic_net"):
+            net.critic_net.load_state_dict(tck["value_net_state_dict"])
+        elif "value_net_state_dict" in tck and hasattr(net, "value_net"):
+            net.value_net.load_state_dict(tck["value_net_state_dict"])
+        if "value_head_state_dict" in tck and hasattr(net, "value_head"):
+            net.value_head.load_state_dict(tck["value_head_state_dict"])
+        t_rms.mean.copy_(tck["teacher_mean"].to(device))
+        t_rms.var.copy_(tck["teacher_var"].to(device))
+        t_rms.count = 1e6
+        net.log_std.data.fill_(math.log(0.18))
+        print(f"  [WARM-START TEACHER] Loaded weights from {init_teacher_ckpt}", flush=True)
+    opt = torch.optim.Adam(net.parameters(), lr=1.5e-4 if init_teacher_ckpt else 3e-4, eps=1e-5)
 
     B, T = n_envs, n_steps
     buf_obs = torch.zeros((T, B, t_dim), device=device)
@@ -510,6 +526,8 @@ def main():
     p.add_argument("--base-student", type=str, default=str(MODELS_ROOT / "outer_distill_20261222_041111" / "best_outer_loop.pt"))
     p.add_argument("--base-teacher-ckpt", type=str, default=None, help="Reuse an already-trained 97% Base Teacher checkpoint")
     p.add_argument("--outpost-teacher-ckpt", type=str, default=None, help="Reuse an already-trained 96.5% Outpost Teacher checkpoint")
+    p.add_argument("--init-base-teacher", type=str, default=None, help="Warm-start Base Teacher from existing Teacher checkpoint")
+    p.add_argument("--init-outpost-teacher", type=str, default=None, help="Warm-start Outpost Teacher from existing Teacher checkpoint")
     p.add_argument("--targets", type=str, default="base,outpost", help="Comma-separated targets to run: base,outpost or outpost")
     p.add_argument("--teacher-steps", type=int, default=160_000_000)
     p.add_argument("--dagger-rounds", type=int, default=40)
@@ -542,7 +560,15 @@ def main():
             t_ckpt = Path(args.outpost_teacher_ckpt).resolve()
             print(f"[OUTPOST Phase A SKIPPED] Reusing Teacher: {t_ckpt}", flush=True)
         else:
-            t_ckpt = _train_teacher_for_target(t_dir, inner_ckpt, scene_bundle, mode, total_steps=args.teacher_steps)
+            init_t = None
+            if mode == "base" and args.init_base_teacher:
+                init_t = Path(args.init_base_teacher).resolve()
+            elif mode == "outpost" and args.init_outpost_teacher:
+                init_t = Path(args.init_outpost_teacher).resolve()
+            t_ckpt = _train_teacher_for_target(
+                t_dir, inner_ckpt, scene_bundle, mode,
+                total_steps=args.teacher_steps, init_teacher_ckpt=init_t,
+            )
         if STOP_FLAG_PATH.exists():
             break
         results[mode] = _train_student_for_target(
