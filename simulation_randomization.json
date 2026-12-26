@@ -78,10 +78,10 @@
     },
     "wind": {
       "mean_speed_m_s": {
-        "value": 1.4,
+        "value": 0.8,
         "range": [
           0.0,
-          2.8
+          1.6
         ]
       },
       "direction_world_deg": {
@@ -91,13 +91,13 @@
           360.0
         ]
       },
-      "max_total_speed_m_s": 4.2,
+      "max_total_speed_m_s": 2.5,
       "gust": {
         "enabled": true,
         "amplitude_world_m_s": [
-          0.5,
-          0.5,
-          0.15
+          0.35,
+          0.35,
+          0.1
         ],
         "frequency_hz_range": [
           0.15,
@@ -107,10 +107,10 @@
       "gust_pulse": {
         "enabled": true,
         "peak_speed_m_s": {
-          "value": 0.25,
+          "value": 0.15,
           "range": [
             0.0,
-            0.6
+            0.35
           ]
         },
         "start_s_range": [

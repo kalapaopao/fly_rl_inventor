@@ -74,7 +74,8 @@ def _eval_teacher_mode(
     for _ in range(180):
         ot = teacher_rms.normalize(_build_teacher_obs(env, obs["critic"]))
         act = torch.clamp(net.action_net(net.policy_net(ot)), -1.0, 1.0)
-        obs, _, dones, info = env.step(act)
+        seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
+        obs, _, dones, info = env.step(torch.where(seen_f, act, torch.zeros_like(act)))
         if dones.any():
             d_ids = torch.nonzero(dones, as_tuple=False).squeeze(-1).cpu().numpy()
             for i, b in enumerate(d_ids):
@@ -142,6 +143,7 @@ def _train_teacher_for_target(
     B, T = n_envs, n_steps
     buf_obs = torch.zeros((T, B, t_dim), device=device)
     buf_act = torch.zeros((T, B, 2), device=device)
+    buf_seen = torch.zeros((T, B), device=device)
     buf_logp = torch.zeros((T, B), device=device)
     buf_rew = torch.zeros((T, B), device=device)
     buf_done = torch.zeros((T, B), device=device)
@@ -174,8 +176,11 @@ def _train_teacher_for_target(
                     t_rms.update(t_obs)
                     ot = t_rms.normalize(t_obs)
                     act, logp, _, val = net.get_action_and_value(ot, ot)
-                    buf_obs[t] = ot; buf_act[t] = act; buf_logp[t] = logp; buf_val[t] = val
-                    obs, rew, dones, info = env.step(act)
+                    seen_m = (~env.env.rail_on) & (env.vis_seen_ever > 0.5)
+                    buf_obs[t] = ot; buf_act[t] = act; buf_seen[t] = seen_m.float()
+                    buf_logp[t] = logp; buf_val[t] = val
+                    act_exec = torch.where((env.vis_seen_ever > 0.5).unsqueeze(-1), act, torch.zeros_like(act))
+                    obs, rew, dones, info = env.step(act_exec)
                     if "trunc_ids" in info and "trunc_critic_obs" in info:
                         t_ids = info["trunc_ids"]
                         tc_full = torch.cat((info["trunc_critic_obs"], _extract_extra_priv(env)[t_ids]), dim=-1)
@@ -202,6 +207,7 @@ def _train_teacher_for_target(
 
             N = T * B
             f_obs = buf_obs.reshape(N, t_dim); f_act = buf_act.reshape(N, 2)
+            f_seen = buf_seen.reshape(N)
             f_lp = buf_logp.reshape(N); f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N)
             f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
@@ -212,10 +218,13 @@ def _train_teacher_for_target(
                     idx = perm[s : s + batch_size]
                     _, nlp, ent, nv = net.get_action_and_value(f_obs[idx], f_obs[idx], f_act[idx])
                     ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
-                    pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.8, 1.2) * f_adv[idx]).mean()
+                    sm = f_seen[idx]
+                    sm_den = sm.sum().clamp(min=1.0)
+                    pl = -(torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.8, 1.2) * f_adv[idx]) * sm).sum() / sm_den
                     vc = f_val[idx] + torch.clamp(nv - f_val[idx], -0.2, 0.2)
                     vl = 0.5 * torch.max((nv - f_ret[idx]) ** 2, (vc - f_ret[idx]) ** 2).mean()
-                    loss = pl + 0.5 * vl - 0.001 * ent.mean()
+                    ent_m = (ent * sm).sum() / sm_den
+                    loss = pl + 0.5 * vl - 0.001 * ent_m
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
             with torch.no_grad():
