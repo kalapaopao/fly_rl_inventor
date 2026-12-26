@@ -58,22 +58,22 @@
     "temperature_C": {
       "value": 22.0,
       "range": [
-        18.0,
-        28.0
+        5.0,
+        38.0
       ]
     },
     "relative_humidity_pct": {
       "value": 55.0,
       "range": [
-        40.0,
-        65.0
+        20.0,
+        90.0
       ]
     },
     "pressure_Pa": {
       "value": 101325.0,
       "range": [
-        100000.0,
-        102000.0
+        98000.0,
+        103000.0
       ]
     },
     "wind": {
@@ -181,24 +181,24 @@
       ]
     },
     "servo_lag_ms": {
-      "value": 10.0,
+      "value": 12.0,
       "range": [
-        10.0,
-        10.0
+        8.0,
+        18.0
       ]
     },
     "link_delay_ms": {
-      "value": 3.0,
+      "value": 12.0,
       "range": [
-        1.0,
-        10.0
+        5.0,
+        25.0
       ]
     },
     "link_jitter_ms": {
-      "value": 1.0,
+      "value": 2.0,
       "range": [
         0.0,
-        3.0
+        5.0
       ]
     },
     "drop_probability": {
@@ -353,15 +353,15 @@
     "camera_pitch_offset_deg": {
       "value": -5.0,
       "range": [
-        -5.5,
-        -4.5
+        -6.0,
+        -4.0
       ]
     },
     "camera_yaw_offset_deg": {
       "value": 0.0,
       "range": [
-        -0.5,
-        0.5
+        -1.0,
+        1.0
       ]
     },
     "vision_pixel_jitter_px": {
@@ -387,23 +387,23 @@
     }
   },
   "vision_stress_dr": {
-    "guide": "真机严苛视觉压力随机化（方案A GRU抗1/3视觉断帧训练用）：4种工况按比例抽样（正常视觉、高随机丢帧、中段1/3后末段盲飞、晚开眼仅末段1/3可见），修改保存后下次训练生效。",
+    "guide": "真机逼真视觉压力随机化：55%正常视觉 + 20%高随机丢帧 + 15%近距致盲 + 10%延迟开眼(0.45~0.75s)，去掉前哨撞板前才开眼的无解盲飞。",
     "enabled": true,
-    "normal_ratio": 0.35,
-    "heavy_drop_ratio": 0.25,
-    "mid_third_cutoff_ratio": 0.2,
-    "late_open_ratio": 0.2,
+    "normal_ratio": 0.55,
+    "heavy_drop_ratio": 0.2,
+    "mid_third_cutoff_ratio": 0.15,
+    "late_open_ratio": 0.1,
     "heavy_drop_prob_range": [
-      0.3,
-      0.65
+      0.15,
+      0.4
     ],
     "mid_cutoff_t_air_s_range": [
-      1.15,
-      1.55
+      1.05,
+      1.45
     ],
     "late_open_t_air_s_range": [
-      0.9,
-      1.35
+      0.45,
+      0.75
     ]
   },
   "launch_rail": {
