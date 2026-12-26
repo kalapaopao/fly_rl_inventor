@@ -98,12 +98,14 @@ def _eval_teacher_mode(
 
 def _train_teacher_for_target(
     teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str,
-    total_steps: int = 160_000_000, init_teacher_ckpt: Path | None = None,
+    total_steps: int = 180_000_000, init_teacher_ckpt: Path | None = None,
+    n_envs: int = 8192,
 ) -> Path:
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps)\n{'='*84}", flush=True)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
-    n_envs, n_steps, batch_size = 8192, 16, 4096
+    n_steps = 16
+    batch_size = max(4096, n_envs // 2)
 
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
@@ -232,7 +234,7 @@ def _train_teacher_for_target(
                         teacher_dir, "best", inner_ckpt, net, t_rms, ret_rms,
                         10, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
                     )
-                if ev["hit_rate_pct"] >= 97.0:
+                if ev["hit_rate_pct"] >= 96.0:
                     streak += 1
                     if streak >= 2:
                         print(f"  [Teacher-{target_mode}] Early-stop mastered ({ev['hit_rate_pct']:.1f}%)!", flush=True)
@@ -257,6 +259,7 @@ def _train_student_for_target(
     target_mode: str,
     dagger_rounds: int = 40,
     ppo_steps: int = 240_000_000,
+    n_envs: int = 8192,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
@@ -272,14 +275,10 @@ def _train_student_for_target(
     actor_rms = TorchRunningMeanStd((actor_dim,), device=device)
     critic_rms = TorchRunningMeanStd((critic_dim,), device=device)
     ret_rms = TorchRunningMeanStd((), device=device)
-    if target_mode == "base":
-        actor_rms.mean.copy_(s_ck["actor_mean"].to(device)); actor_rms.var.copy_(s_ck["actor_var"].to(device)); actor_rms.count = 1e6
-        critic_rms.mean.copy_(s_ck["critic_mean"].to(device)); critic_rms.var.copy_(s_ck["critic_var"].to(device)); critic_rms.count = 1e6
-        ret_rms.var.copy_(s_ck["ret_var"].to(device)); ret_rms.count = 1e6
-    # For Outpost (15.2m / 14.35 m/s), keep actor_rms/critic_rms/ret_rms fresh and fit them during Phase B!
+    # Keep actor_rms/critic_rms/ret_rms fresh for BOTH Base and Outpost so new weather/wind/delay DR stats fit cleanly!
 
     state = dict(
-        run_dir=str(run_dir), seed=42, n_envs=8192, sim_engine="warp_hierarchical",
+        run_dir=str(run_dir), seed=42, n_envs=n_envs, sim_engine="warp_hierarchical",
         physics_backend="warp_hierarchical", eval_backend="warp_hierarchical",
         inner_ckpt=str(inner_ckpt), use_rail=True, use_curriculum=False, curriculum_level=1.0,
         action_space="hierarchical_2d_overload", outer_feature_version=OUTER_FEATURE_VERSION,
@@ -311,21 +310,20 @@ def _train_student_for_target(
     best_d_plate = -1.0
 
     try:
-        # Warm up target-specific actor_rms on Outpost before filling DAgger buffer
-        if target_mode != "base":
-            with torch.no_grad():
-                for _ in range(120):
-                    actor_rms.update(obs["actor"])
-                    critic_rms.update(obs["critic"])
-                    obs, _, _, _ = env_d.step(torch.zeros((2048, 2), device=device))
-            obs = env_d.reset_all()
+        # Warm up target-specific actor_rms & critic_rms on current DR environment before filling DAgger buffer
+        with torch.no_grad():
+            for _ in range(120):
+                actor_rms.update(obs["actor"])
+                critic_rms.update(obs["critic"])
+                obs, _, _, _ = env_d.step(torch.zeros((2048, 2), device=device))
+        obs = env_d.reset_all()
 
         for rnd in range(1, dagger_rounds + 1):
             beta = max(0.0, 0.45 * (1.0 - (rnd - 1) / 18.0))
             net.eval()
             with torch.no_grad():
                 for _ in range(96):
-                    if target_mode != "base" and rnd <= 15:
+                    if rnd <= 15:
                         actor_rms.update(obs["actor"])
                         critic_rms.update(obs["critic"])
                     oa = actor_rms.normalize(obs["actor"])
@@ -384,10 +382,10 @@ def _train_student_for_target(
         net.action_net.load_state_dict(bd["action_net_state_dict"])
 
     # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: LOW-LR PPO + VISION-GATED BC ({ppo_steps:,} steps)\n{'='*84}", flush=True)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: LOW-LR PPO + VISION-GATED BC ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
     net.log_std.data.fill_(math.log(0.12))
     env = OuterLoopGuidedEnv(
-        inner_ckpt_path=inner_ckpt, num_envs=8192, device="cuda",
+        inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
         seed=501 if target_mode == "base" else 601,
         scene_bundle=scene_bundle, outer_obs_stack=10,
@@ -395,7 +393,8 @@ def _train_student_for_target(
     )
     _configure_target_speed(env, target_mode)
     opt = torch.optim.Adam(net.parameters(), lr=1.8e-4, eps=1e-5)
-    B, T = 8192, 16
+    B, T = n_envs, 16
+    ppo_mb = max(4096, n_envs // 2)
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
     buf_oc = torch.zeros((T, B, critic_dim), device=device)
     buf_ta = torch.zeros((T, B, 2), device=device)
@@ -465,8 +464,8 @@ def _train_student_for_target(
             critic_only = it <= 10
             for _ in range(5):
                 perm = torch.randperm(N, device=device)
-                for s in range(0, N, 4096):
-                    idx = perm[s : s + 4096]
+                for s in range(0, N, ppo_mb):
+                    idx = perm[s : s + ppo_mb]
                     _, nlp, ent, nv = net.get_action_and_value(f_oa[idx], f_oc[idx], f_act[idx])
                     vc = f_val[idx] + torch.clamp(nv - f_val[idx], -0.2, 0.2)
                     vl = 0.5 * torch.max((nv - f_ret[idx]) ** 2, (vc - f_ret[idx]) ** 2).mean()
@@ -529,9 +528,10 @@ def main():
     p.add_argument("--init-base-teacher", type=str, default=None, help="Warm-start Base Teacher from existing Teacher checkpoint")
     p.add_argument("--init-outpost-teacher", type=str, default=None, help="Warm-start Outpost Teacher from existing Teacher checkpoint")
     p.add_argument("--targets", type=str, default="base,outpost", help="Comma-separated targets to run: base,outpost or outpost")
-    p.add_argument("--teacher-steps", type=int, default=160_000_000)
+    p.add_argument("--teacher-steps", type=int, default=180_000_000)
     p.add_argument("--dagger-rounds", type=int, default=40)
     p.add_argument("--ppo-steps", type=int, default=240_000_000)
+    p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (16384 recommended on L40/4090/A100)")
     args = p.parse_args()
 
     torch.set_num_threads(4)
@@ -567,13 +567,13 @@ def main():
                 init_t = Path(args.init_outpost_teacher).resolve()
             t_ckpt = _train_teacher_for_target(
                 t_dir, inner_ckpt, scene_bundle, mode,
-                total_steps=args.teacher_steps, init_teacher_ckpt=init_t,
+                total_steps=args.teacher_steps, init_teacher_ckpt=init_t, n_envs=args.n_envs,
             )
         if STOP_FLAG_PATH.exists():
             break
         results[mode] = _train_student_for_target(
             s_dir, base_s, t_ckpt, inner_ckpt, scene_bundle, mode,
-            dagger_rounds=args.dagger_rounds, ppo_steps=args.ppo_steps,
+            dagger_rounds=args.dagger_rounds, ppo_steps=args.ppo_steps, n_envs=args.n_envs,
         )
         if STOP_FLAG_PATH.exists():
             break
