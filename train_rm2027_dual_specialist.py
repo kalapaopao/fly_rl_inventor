@@ -296,9 +296,9 @@ def _train_student_for_target(
     d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
     d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
 
-    dagger_envs = min(8192, n_envs)
-    dagger_steps_per_round = max(24, (96 * 2048) // dagger_envs)
-    dagger_warmup_steps = max(32, (120 * 2048) // dagger_envs)
+    dagger_envs = min(4096, n_envs)
+    dagger_steps_per_round = 96
+    dagger_warmup_steps = 160
     env_d = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=dagger_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
@@ -307,7 +307,7 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env_d, target_mode)
-    max_buf = 900_000
+    max_buf = 1_200_000
     b_obs = torch.zeros((max_buf, actor_dim), device=device, dtype=torch.float16)
     b_ta = torch.zeros((max_buf, 2), device=device, dtype=torch.float32)
     b_aux = torch.zeros((max_buf, 18), device=device, dtype=torch.float16)
@@ -316,22 +316,23 @@ def _train_student_for_target(
     best_d_plate = -1.0
 
     try:
-        # Warm up target-specific actor_rms & critic_rms on current DR environment before filling DAgger buffer
+        # Warm up actor_rms & critic_rms over FULL Teacher-guided flights (160 steps = 3.2s)
+        # so normalization covers launch -> climb -> vision lock -> terminal dive, then keep actor_rms frozen in DAgger!
         with torch.no_grad():
             for _ in range(dagger_warmup_steps):
                 actor_rms.update(obs["actor"])
                 critic_rms.update(obs["critic"])
-                obs, _, _, _ = env_d.step(torch.zeros((dagger_envs, 2), device=device))
+                ot = torch.clamp((_build_teacher_obs(env_d, obs["critic"]) - t_mean) / t_std, -10.0, 10.0)
+                a_t = torch.clamp(t_net.action_net(t_net.policy_net(ot)), -1.0, 1.0)
+                seen_f = (env_d.vis_seen_ever > 0.5).unsqueeze(-1)
+                obs, _, _, _ = env_d.step(torch.where(seen_f, a_t, torch.zeros_like(a_t)))
         obs = env_d.reset_all()
 
         for rnd in range(1, dagger_rounds + 1):
-            beta = max(0.0, 0.45 * (1.0 - (rnd - 1) / 18.0))
+            beta = max(0.0, 0.90 * (1.0 - (rnd - 1) / 25.0))
             net.eval()
             with torch.no_grad():
                 for _ in range(dagger_steps_per_round):
-                    if rnd <= 15:
-                        actor_rms.update(obs["actor"])
-                        critic_rms.update(obs["critic"])
                     oa = actor_rms.normalize(obs["actor"])
                     ot = torch.clamp((_build_teacher_obs(env_d, obs["critic"]) - t_mean) / t_std, -10.0, 10.0)
                     a_t = torch.clamp(t_net.action_net(t_net.policy_net(ot)), -1.0, 1.0)
