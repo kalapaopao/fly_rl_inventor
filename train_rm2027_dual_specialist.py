@@ -48,11 +48,11 @@ MODELS_ROOT = ROOT / "runs" / "rl_models"
 def _configure_target_speed(env: OuterLoopGuidedEnv, target_mode: str):
     if target_mode == "outpost":
         ls = env.env.rand_cfg["launch_speed"]
-        ls["ref_speed_m_s"] = 15.0
-        ls["value_m_s"] = 15.0
+        ls["ref_speed_m_s"] = 14.35
+        ls["value_m_s"] = 14.35
         sc = float(ls.get("scatter_m_s", 0.22)) * 0.85
         ls["scatter_m_s"] = round(sc, 3)
-        ls["range_m_s"] = [round(15.0 - 2.8 * sc, 2), round(15.0 + 2.8 * sc, 2)]
+        ls["range_m_s"] = [round(14.35 - 2.8 * sc, 2), round(14.35 + 2.8 * sc, 2)]
 
 
 @torch.no_grad()
