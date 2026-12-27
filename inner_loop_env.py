@@ -232,10 +232,15 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         err_ay = (accel_mean[:, 1] - self.cmd_accel_xy[:, 1]).abs()
         err_r = self.omega_b[:, 2].abs()
 
-        # High-agility overload tracking: wide Gaussian + strong linear gradient so the policy
-        # pushes all the way to the physical aerodynamic limit (3.5~5.5 m/s^2) instead of settling at 2.2 m/s^2.
-        r_ax = 2.6 * torch.exp(-((err_ax / 1.80) ** 2)) - 0.38 * err_ax.clamp(max=12.0)
-        r_ay = 2.6 * torch.exp(-((err_ay / 1.80) ** 2)) - 0.38 * err_ay.clamp(max=12.0)
+        # 8-direction balanced high-agility overload tracking:
+        # Boost push-down (cmd_ay < -1.0) by 1.45x to overcome natural positive-AoA lift,
+        # and boost 2D diagonal combined turns + high lateral turns so all 8 directions are strong & symmetric!
+        is_diag = (self.cmd_accel_xy[:, 0].abs() > 1.5) & (self.cmd_accel_xy[:, 1].abs() > 1.5)
+        is_push_dn = self.cmd_accel_xy[:, 1] < -1.0
+        w_ax = torch.where(is_diag, 1.25, torch.where(self.cmd_accel_xy[:, 0].abs() > 2.5, 1.15, 1.0))
+        w_ay = torch.where(is_push_dn, 1.45, 1.0) * torch.where(is_diag, 1.20, 1.0)
+        r_ax = w_ax * (2.6 * torch.exp(-((err_ax / 1.80) ** 2)) - 0.38 * err_ax.clamp(max=12.0))
+        r_ay = w_ay * (2.6 * torch.exp(-((err_ay / 1.80) ** 2)) - 0.38 * err_ay.clamp(max=12.0))
         # Keep roll well controlled without starving aggressive lateral turns
         r_roll = 0.85 * torch.exp(-((err_r / 0.30) ** 2)) - 0.14 * err_r.clamp(max=4.0) - 0.15 * (self.last_g_body[:, 0] ** 2)
 

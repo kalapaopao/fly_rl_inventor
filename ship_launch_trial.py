@@ -685,6 +685,32 @@ def run_once(argv=None):
                             mujoco.mjv_initGeom(viewer.user_scn.geoms[viewer.user_scn.ngeom],mujoco.mjtGeom.mjGEOM_SPHERE,
                                                 np.array([0.045,0.0,0.0]),ppos_v,np.eye(3).flatten(),np.array([1.0,0.2,0.2,0.85],dtype=np.float32))
                             viewer.user_scn.ngeom+=1
+                    # Draw live 3D Brain Desired Overload Arrow (Magenta) vs Cerebellum Actual Accel Arrow (Cyan)
+                    if controller is not None and session.phase!='READY' and viewer.user_scn.ngeom+2<=viewer.user_scn.maxgeom:
+                        tel_arr=controller.telemetry()
+                        if tel_arr.get('is_hierarchical',False):
+                            oc_a=tel_arr.get('outer_cmd',[0.0,0.0])
+                            ac_a=tel_arr.get('actual_acc_g',[0.0,0.0])
+                            cmax_a=max(float(tel_arr.get('outer_cmd_max_g',3.5)),1e-3)
+                            R_bw_a=d.xmat[body].reshape(3,3)
+                            p0_a=d.xpos[body].copy()
+                            cmd_mag=float(np.hypot(oc_a[0],oc_a[1]))
+                            if cmd_mag>0.03:
+                                v_cmd_w=R_bw_a@np.array([oc_a[0],oc_a[1],0.0],dtype=np.float64)
+                                p1_cmd=p0_a+v_cmd_w*0.55
+                                g_cmd=viewer.user_scn.geoms[viewer.user_scn.ngeom]
+                                mujoco.mjv_initGeom(g_cmd,mujoco.mjtGeom.mjGEOM_ARROW,np.zeros(3),np.zeros(3),np.eye(3).flatten(),np.array([1.0,0.12,0.88,0.95],dtype=np.float32))
+                                mujoco.mjv_connector(g_cmd,mujoco.mjtGeom.mjGEOM_ARROW,0.012,p0_a,p1_cmd)
+                                viewer.user_scn.ngeom+=1
+                            acc_nx=float(np.clip(ac_a[0]/cmax_a,-1.2,1.2))
+                            acc_ny=float(np.clip(ac_a[1]/cmax_a,-1.2,1.2))
+                            if float(np.hypot(acc_nx,acc_ny))>0.04 and viewer.user_scn.ngeom+1<=viewer.user_scn.maxgeom:
+                                v_acc_w=R_bw_a@np.array([acc_nx,acc_ny,0.0],dtype=np.float64)
+                                p1_acc=p0_a+v_acc_w*0.55
+                                g_acc=viewer.user_scn.geoms[viewer.user_scn.ngeom]
+                                mujoco.mjv_initGeom(g_acc,mujoco.mjtGeom.mjGEOM_ARROW,np.zeros(3),np.zeros(3),np.eye(3).flatten(),np.array([0.08,0.95,1.0,0.82],dtype=np.float32))
+                                mujoco.mjv_connector(g_acc,mujoco.mjtGeom.mjGEOM_ARROW,0.009,p0_a,p1_acc)
+                                viewer.user_scn.ngeom+=1
                 if force_text or now-last_text>=1/panel_hz:
                     current=float(np.linalg.norm(d.qvel[session.va:session.va+3])) if session.phase!='READY' else 0.
                     elapsed=now-session.start_wall if session.active else session.last_wall_s
@@ -755,8 +781,34 @@ def run_once(argv=None):
                             labels,values=text(m,d,info,camera,latest)
                             texts.append((font,mujoco.mjtGridPos.mjGRID_TOPRIGHT,labels,values))
                         if not (vision_overlay and show_parameters):
-                            br_labels='Seed\nRL Score Total\n  Prog / Align\n  Vis / Stab\n  Smooth / Term\n  MinDist'
-                            br_vals=(f'{args.seed}\n{rew_state["total"]:+.1f}\n'
+                            tel_br=controller.telemetry() if controller is not None else {}
+                            oc_b=tel_br.get('outer_cmd',[0.0,0.0])
+                            ac_b=tel_br.get('actual_acc_g',[0.0,0.0])
+                            cmax_b=float(tel_br.get('outer_cmd_max_g',3.5))
+                            # Project body-frame overload command into world Right / Up (handles invert_180=True cleanly!)
+                            R_bw_hud=d.xmat[body].reshape(3,3)
+                            nose_w= -R_bw_hud[:,2]
+                            fwd_xy=np.array([nose_w[0],nose_w[1],0.0],dtype=np.float64)
+                            fwd_n=float(np.linalg.norm(fwd_xy))
+                            if fwd_n>1e-4:
+                                fwd_xy/=fwd_n
+                            else:
+                                fwd_xy=np.array([0.0,1.0,0.0],dtype=np.float64)
+                            right_w=np.array([fwd_xy[1],-fwd_xy[0],0.0],dtype=np.float64)
+                            up_w=np.array([0.0,0.0,1.0],dtype=np.float64)
+                            v_cmd_hud=R_bw_hud@np.array([oc_b[0],oc_b[1],0.0],dtype=np.float64)
+                            cmd_r=float(np.dot(v_cmd_hud,right_w)); cmd_u=float(np.dot(v_cmd_hud,up_w))
+                            dx_dir='R' if cmd_r>=0 else 'L'
+                            dy_dir='UP' if cmd_u>=0 else 'DN'
+                            cmd_g_tot=float(np.hypot(oc_b[0],oc_b[1]))*cmax_b
+                            acc_g_tot=float(np.hypot(ac_b[0],ac_b[1]))
+                            vis_tag='LOCKED' if tel_br.get('vision_detected',False) else ('DROPPED' if tel_br.get('vision_seen_ever',False) else 'BLIND')
+                            br_labels='Seed\nBrain Cmd (Magenta)\nCereb Acc (Cyan)\nVision State\nRL Score Total\n  Prog / Align\n  Vis / Stab\n  Smooth / Term\n  MinDist'
+                            br_vals=(f'{args.seed}\n'
+                                     f'{dx_dir}{abs(cmd_r):.2f} / {dy_dir}{abs(cmd_u):.2f} ({cmd_g_tot:.2f}g)\n'
+                                     f'{ac_b[0]:+.2f}g / {ac_b[1]:+.2f}g ({acc_g_tot:.2f}g)\n'
+                                     f'{vis_tag} (dx={tel_br.get("vision_dx",0.0):+.2f} dy={tel_br.get("vision_dy",0.0):+.2f})\n'
+                                     f'{rew_state["total"]:+.1f}\n'
                                      f'{rew_state["prog"]:+.1f} / {rew_state["align"]:+.1f}\n'
                                      f'{rew_state["vis"]:+.1f} / {rew_state["stab"]:+.1f}\n'
                                      f'{rew_state["smooth"]:+.1f} / {rew_state["term"]:+.1f}\n'
