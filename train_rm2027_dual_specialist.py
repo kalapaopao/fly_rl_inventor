@@ -265,6 +265,7 @@ def _train_student_for_target(
     n_envs: int = 8192,
     resume_student_ckpt: Path | None = None,
     patience_evals: int = 0,
+    bc_anneal_frac: float = 0.30,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
@@ -450,7 +451,12 @@ def _train_student_for_target(
             it += 1
             frac = min(1.0, num_steps / max(ppo_steps, 1))
             lr_now = 1.5e-5 + 0.5 * (ppo_lr_init - 1.5e-5) * (1.0 + math.cos(math.pi * frac))
-            bc_now = 0.05 + (0.005 - 0.05) * frac
+            # Anneal Teacher BC anchor cleanly to 0.0 over first bc_anneal_frac of Phase C
+            # so pure-vision Student Actor breaks free from privileged-Teacher averaging bias!
+            if bc_anneal_frac <= 0.0 or frac >= bc_anneal_frac:
+                bc_now = 0.0
+            else:
+                bc_now = 0.04 * (1.0 - frac / bc_anneal_frac)
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
 
@@ -507,9 +513,12 @@ def _train_student_for_target(
                     else:
                         ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
                         pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.85, 1.15) * f_adv[idx]).mean()
-                        ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
-                        bcl = (F.smooth_l1_loss(ma, f_ta[idx], reduction="none", beta=0.05).mean(dim=-1) * f_sn[idx]).sum() / f_sn[idx].sum().clamp(min=1.0)
-                        loss = pl + 0.5 * vl - 0.0008 * ent.mean() + bc_now * bcl
+                        if bc_now > 0.0:
+                            ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
+                            bcl = (F.smooth_l1_loss(ma, f_ta[idx], reduction="none", beta=0.05).mean(dim=-1) * f_sn[idx]).sum() / f_sn[idx].sum().clamp(min=1.0)
+                            loss = pl + 0.5 * vl - 0.0008 * ent.mean() + bc_now * bcl
+                        else:
+                            loss = pl + 0.5 * vl - 0.0008 * ent.mean()
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
             with torch.no_grad():
@@ -577,6 +586,8 @@ def main():
     p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (16384 recommended on L40/4090/A100)")
     p.add_argument("--resume-student", type=str, default=None, help="Resume Student directly into Phase C PPO from saved best_outer_loop.pt")
     p.add_argument("--patience-evals", type=int, default=0, help="Plateau early-stop patience in evals (0=disabled)")
+    p.add_argument("--bc-anneal-frac", type=float, default=0.30, help="Fraction of Phase C over which Teacher BC anneals to 0.0 (0.0=pure Asymmetric PPO)")
+    p.add_argument("--inner-ckpt", type=str, default=None, help="Override inner-loop (cerebellum) checkpoint path")
     args = p.parse_args()
 
     torch.set_num_threads(4)
@@ -586,7 +597,8 @@ def main():
         except OSError: pass
 
     base_s = Path(args.base_student).resolve()
-    inner_ckpt = Path(torch.load(str(base_s), map_location="cpu")["inner_ckpt"]).resolve()
+    inner_ckpt = Path(args.inner_ckpt).resolve() if args.inner_ckpt else Path(torch.load(str(base_s), map_location="cpu")["inner_ckpt"]).resolve()
+    print(f"[INNER-LOOP CEREBELLUM] Using: {inner_ckpt}", flush=True)
     scene_bundle = build_fast_scene_bundle(use_rail=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     t_all = time.perf_counter()
@@ -621,6 +633,7 @@ def main():
             s_dir, base_s, t_ckpt, inner_ckpt, scene_bundle, mode,
             dagger_rounds=args.dagger_rounds, ppo_steps=args.ppo_steps, n_envs=args.n_envs,
             resume_student_ckpt=resume_s, patience_evals=args.patience_evals,
+            bc_anneal_frac=args.bc_anneal_frac,
         )
         if STOP_FLAG_PATH.exists():
             break
