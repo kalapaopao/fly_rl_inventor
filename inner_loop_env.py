@@ -86,12 +86,22 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         ax_cmd = self._u(n, -amax, amax)
         ay_cmd = self._u(n, -amax, amax)
         u_mode = torch.rand(n, device=dev, dtype=dt, generator=self.gen)
-        # 15% pure zero-overload hold (0, 0) for rock-solid straight glide
-        hold = u_mode < 0.15
-        # 30% pure high-agility lateral snap-turn (ay=0) to unlock maximum uncoupled yaw/lateral G
-        pure_x = (u_mode >= 0.15) & (u_mode < 0.45)
-        # 20% pure vertical pull-up / push-down (ax=0)
-        pure_y = (u_mode >= 0.45) & (u_mode < 0.65)
+        # 10% pure zero-overload hold (0, 0) for rock-solid straight glide
+        hold = u_mode < 0.10
+        # 20% pure high-agility lateral snap-turn (ay=0)
+        pure_x = (u_mode >= 0.10) & (u_mode < 0.30)
+        # 20% pure vertical pull-up / push-down (ax=0) with strong low-speed authority
+        pure_y = (u_mode >= 0.30) & (u_mode < 0.50)
+        # 30% high-G 2D diagonal combined maneuvers (UL / UR / DL / DR: |ax| & |ay| in [0.45*amax, amax])
+        diag_hi = (u_mode >= 0.50) & (u_mode < 0.80)
+        # 20% uniform 2D combined maneuvers across full [-amax, amax]^2
+        if diag_hi.any():
+            sx = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.5, -1.0, 1.0)
+            sy = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.5, -1.0, 1.0)
+            mag_x = self._u(n, 0.45 * amax, amax)
+            mag_y = self._u(n, 0.45 * amax, amax)
+            ax_cmd = torch.where(diag_hi, sx * mag_x, ax_cmd)
+            ay_cmd = torch.where(diag_hi, sy * mag_y, ay_cmd)
         ax_cmd = torch.where(hold | pure_y, torch.zeros_like(ax_cmd), ax_cmd)
         ay_cmd = torch.where(hold | pure_x, torch.zeros_like(ay_cmd), ay_cmd)
         self.cmd_accel_xy[env_ids] = torch.stack((ax_cmd, ay_cmd), dim=-1)
@@ -115,7 +125,10 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         pitch0 = self._u(n, -35.0, 35.0)
         yaw0 = torch.zeros(n, device=dev, dtype=dt)
         roll0 = self._u(n, -20.0 * max(0.25, cur), 20.0 * max(0.25, cur))
-        spd0 = self._u(n, 12.0, 19.2)
+        # Cover both low-speed Outpost mid/terminal (9.5~13.5 m/s, 40% weight) and high-speed Base (13.5~19.5 m/s)
+        spd_lo = self._u(n, 9.5, 13.5)
+        spd_hi = self._u(n, 13.5, 19.5)
+        spd0 = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.40, spd_lo, spd_hi)
 
         q0 = _ship_quat_batch_t(yaw0, pitch0, roll0, invert_180=self.invert_180)
         R0 = _quat_to_mat_t(q0)
@@ -228,7 +241,7 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
 
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
-        r_smooth = -0.012 * da2 - 0.002 * a2
+        r_smooth = -0.010 * da2 - 0.0005 * a2
 
         R_end = _quat_to_mat_t(self.q_bw)
         wind_end = self._wind_at(self.sim_time)
@@ -236,7 +249,7 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         aoa_deg = torch.atan2(-v_air_b[:, 1], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
         beta_deg = torch.atan2(v_air_b[:, 0], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
         total_ang = torch.hypot(aoa_deg, beta_deg)
-        r_stall = -0.03 * (total_ang - 26.0).clamp(min=0.0)
+        r_stall = -0.025 * (total_ang - 30.0).clamp(min=0.0)
 
         nonfinite = (
             (~torch.isfinite(self.x_com).all(dim=-1))
