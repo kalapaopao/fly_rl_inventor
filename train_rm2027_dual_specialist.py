@@ -500,7 +500,7 @@ def _train_student_for_target(
             f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            critic_only = it <= 10
+            critic_only = it <= 25
             for _ in range(ppo_c_epochs):
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, ppo_mb):
