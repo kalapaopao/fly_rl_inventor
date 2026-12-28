@@ -156,6 +156,8 @@ def _train_teacher_for_target(
     best_score = -1e9
     best_plate = 0.0
     streak = 0
+    no_improve_evals = 0
+    max_teacher_steps = max(total_steps * 3, 600_000_000)
     last_eval = 0
     t0 = time.perf_counter()
     it = 0
@@ -164,7 +166,7 @@ def _train_teacher_for_target(
         while num_steps < total_steps:
             it += 1
             frac = min(1.0, num_steps / max(total_steps, 1))
-            lr_now = max(3e-5, base_lr * (1.0 - 0.9 * frac))
+            lr_now = max(5e-5, base_lr * (1.0 - 0.85 * frac))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
 
@@ -231,12 +233,17 @@ def _train_teacher_for_target(
                     flush=True,
                 )
                 sc = ev["hit_rate_pct"] * 20.0 + ev["mean_reward"]
+                improved_plate = (ev["hit_rate_pct"] >= best_plate + 0.5)
                 if sc > best_score:
-                    best_score = sc; best_plate = ev["hit_rate_pct"]
+                    best_score = sc; best_plate = max(best_plate, ev["hit_rate_pct"])
                     _save_teacher_ckpt(
                         teacher_dir, "best", inner_ckpt, net, t_rms, ret_rms,
                         10, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
                     )
+                if improved_plate:
+                    no_improve_evals = 0
+                else:
+                    no_improve_evals += 1
                 if ev["hit_rate_pct"] >= 95.5:
                     streak += 1
                     if streak >= 2:
@@ -244,6 +251,12 @@ def _train_teacher_for_target(
                         break
                 else:
                     streak = 0
+                if num_steps >= total_steps and best_plate < 95.5 and no_improve_evals < 4 and total_steps < max_teacher_steps:
+                    total_steps = min(max_teacher_steps, total_steps + 80_000_000)
+                    print(
+                        f"  [Teacher-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {total_steps:,} steps!",
+                        flush=True,
+                    )
             if STOP_FLAG_PATH.exists():
                 break
     finally:
@@ -551,6 +564,13 @@ def _train_student_for_target(
                 if patience_evals > 0 and num_steps >= 100_000_000 and no_improve_evals >= patience_evals:
                     print(f"  [PPO-{target_mode}] Plateau early-stop after {no_improve_evals} evals without >=0.5% Plate gain (Best={best_plate:.1f}%).", flush=True)
                     break
+                max_ppo_steps = max(ppo_steps * 2, 600_000_000)
+                if num_steps >= ppo_steps and best_plate < 95.0 and no_improve_evals < 5 and ppo_steps < max_ppo_steps:
+                    ppo_steps = min(max_ppo_steps, ppo_steps + 80_000_000)
+                    print(
+                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps!",
+                        flush=True,
+                    )
             if STOP_FLAG_PATH.exists():
                 break
     finally:
