@@ -1284,7 +1284,16 @@ class GpuDartVecEnv:
         # 2. Distance-matched launch speed v0(R)
         ls = self.rand_cfg["launch_speed"]
         if ls.get("distance_matched", False):
-            v_nom = float(ls["ref_speed_m_s"]) + float(ls["slope_m_s_per_m"]) * (radius - float(ls["ref_radius_m"]))
+            if self.target_mode == "outpost":
+                # Use true horizontal distance from muzzle to Outpost (not Base radius!)
+                dist_tgt = torch.hypot(dx_t, dy_t)
+                sec_c_rad = sec_center * (math.pi / 180.0)
+                ref_mx = self.base_anchor_world[0] + r_ref * math.sin(sec_c_rad)
+                ref_my = self.base_anchor_world[1] - r_ref * math.cos(sec_c_rad)
+                ref_dist_out = torch.hypot(self.target_world[0] - ref_mx, self.target_world[1] - ref_my)
+                v_nom = float(ls["ref_speed_m_s"]) + 0.55 * (dist_tgt - ref_dist_out)
+            else:
+                v_nom = float(ls["ref_speed_m_s"]) + float(ls["slope_m_s_per_m"]) * (radius - float(ls["ref_radius_m"]))
             scat = float(ls["scatter_m_s"]) * cur if (ls.get("randomization_enabled", True) and dr) else 0.0
             speed = (v_nom + self._u(n, -scat, scat)).clamp(float(ls["range_m_s"][0]), float(ls["range_m_s"][1]))
         else:

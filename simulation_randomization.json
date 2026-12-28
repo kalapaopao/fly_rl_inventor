@@ -11,7 +11,7 @@
   },
   "landing_zone": {
     "guide": "最高优先级目标落点D形散布区：只需修改 radius_m，正面平切自动按 2/3 等比例缩放，并自动联动发射架偏航/俯仰/初速散布。",
-    "radius_m": 1.5,
+    "radius_m": 1.2,
     "front_flat_ratio": 0.6667,
     "auto_link_launch_params": true
   },
@@ -44,11 +44,11 @@
     "reference": "green_heading",
     "pitch": {
       "center_deg": 33.0,
-      "half_range_deg": 1.5
+      "half_range_deg": 1.2
     },
     "yaw": {
       "center_deg": 0.0,
-      "half_range_deg": 2.0
+      "half_range_deg": 1.6
     }
   },
   "weather": {
@@ -155,7 +155,7 @@
     "ref_radius_m": 24.443,
     "ref_speed_m_s": 18.8,
     "slope_m_s_per_m": 0.485,
-    "scatter_m_s": 0.22,
+    "scatter_m_s": 0.176,
     "value_m_s": 18.8,
     "range_m_s": [
       18.18,
