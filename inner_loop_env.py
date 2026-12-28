@@ -83,27 +83,48 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
             return
         dev, dt = self.device, self.dtype
         amax = self.cmd_accel_max
-        ax_cmd = self._u(n, -amax, amax)
-        ay_cmd = self._u(n, -amax, amax)
         u_mode = torch.rand(n, device=dev, dtype=dt, generator=self.gen)
-        # 10% pure zero-overload hold (0, 0) for rock-solid straight glide
-        hold = u_mode < 0.10
-        # 20% pure high-agility lateral snap-turn (ay=0)
-        pure_x = (u_mode >= 0.10) & (u_mode < 0.30)
-        # 20% pure vertical pull-up / push-down (ax=0) with strong low-speed authority
-        pure_y = (u_mode >= 0.30) & (u_mode < 0.50)
-        # 30% high-G 2D diagonal combined maneuvers (UL / UR / DL / DR: |ax| & |ay| in [0.45*amax, amax])
-        diag_hi = (u_mode >= 0.50) & (u_mode < 0.80)
-        # 20% uniform 2D combined maneuvers across full [-amax, amax]^2
-        if diag_hi.any():
+        # v4 Balanced 8-Direction Cardinal-Priority + Aerodynamic Disk Envelope:
+        #   15% pure zero-overload hold (0, 0) for rock-solid straight glide & zero vision drift
+        #   30% pure high-agility lateral snap-turn (ay=0) preserving maximum lateral authority
+        #   25% pure vertical pull-up / push-down (ax=0, 55% push-down / 45% pull-up for smooth linear curve)
+        #   20% focused 4-quadrant diagonal maneuvers (UL/UR/DL/DR) inside circular disk ||cmd|| <= amax
+        #   10% uniform polar disk 2D combined maneuvers (||cmd|| <= amax)
+        hold = u_mode < 0.15
+        pure_x = (u_mode >= 0.15) & (u_mode < 0.45)
+        pure_y = (u_mode >= 0.45) & (u_mode < 0.70)
+        diag_focus = (u_mode >= 0.70) & (u_mode < 0.90)
+
+        # Default: uniform polar disk (10% bucket)
+        theta_uni = self._u(n, 0.0, 2.0 * math.pi)
+        r_uni = self._u(n, 0.10 * amax, amax)
+        ax_cmd = r_uni * torch.cos(theta_uni)
+        ay_cmd = r_uni * torch.sin(theta_uni)
+
+        # Focused 4-quadrant diagonals (45 deg +- 22.5 deg inside disk r <= amax; 55% lower quadrants)
+        if diag_focus.any():
             sx = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.5, -1.0, 1.0)
-            sy = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.5, -1.0, 1.0)
-            mag_x = self._u(n, 0.45 * amax, amax)
-            mag_y = self._u(n, 0.45 * amax, amax)
-            ax_cmd = torch.where(diag_hi, sx * mag_x, ax_cmd)
-            ay_cmd = torch.where(diag_hi, sy * mag_y, ay_cmd)
-        ax_cmd = torch.where(hold | pure_y, torch.zeros_like(ax_cmd), ax_cmd)
-        ay_cmd = torch.where(hold | pure_x, torch.zeros_like(ay_cmd), ay_cmd)
+            sy = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.55, -1.0, 1.0)
+            phi = self._u(n, math.radians(22.5), math.radians(67.5))
+            r_diag = self._u(n, 0.35 * amax, amax)
+            ax_cmd = torch.where(diag_focus, sx * r_diag * torch.cos(phi), ax_cmd)
+            ay_cmd = torch.where(diag_focus, sy * r_diag * torch.sin(phi), ay_cmd)
+
+        # Pure lateral (30%)
+        ax_pure = self._u(n, -amax, amax)
+        ax_cmd = torch.where(pure_x, ax_pure, ax_cmd)
+        ay_cmd = torch.where(pure_x, torch.zeros_like(ay_cmd), ay_cmd)
+
+        # Pure vertical (25%, 55% push-down / 45% pull-up via frequency, not discontinuous reward)
+        sy_pure = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.55, -1.0, 1.0)
+        ay_pure = sy_pure * self._u(n, 0.0, amax)
+        ax_cmd = torch.where(pure_y, torch.zeros_like(ax_cmd), ax_cmd)
+        ay_cmd = torch.where(pure_y, ay_pure, ay_cmd)
+
+        # Pure hold (15%)
+        ax_cmd = torch.where(hold, torch.zeros_like(ax_cmd), ax_cmd)
+        ay_cmd = torch.where(hold, torch.zeros_like(ay_cmd), ay_cmd)
+
         self.cmd_accel_xy[env_ids] = torch.stack((ax_cmd, ay_cmd), dim=-1)
         # Switch command every 0.30s ~ 0.60s (15 ~ 30 control steps) so sustained max-G turns build fully
         self.cmd_timer_steps[env_ids] = torch.randint(15, 31, (n,), device=dev, generator=self.gen)
@@ -125,10 +146,10 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         pitch0 = self._u(n, -35.0, 35.0)
         yaw0 = torch.zeros(n, device=dev, dtype=dt)
         roll0 = self._u(n, -20.0 * max(0.25, cur), 20.0 * max(0.25, cur))
-        # Cover both low-speed Outpost mid/terminal (9.5~13.5 m/s, 40% weight) and high-speed Base (13.5~19.5 m/s)
+        # Cover both low-speed Outpost mid/terminal (9.5~13.5 m/s, 35% weight) and Base/mid-high (13.5~19.5 m/s, 65%)
         spd_lo = self._u(n, 9.5, 13.5)
         spd_hi = self._u(n, 13.5, 19.5)
-        spd0 = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.40, spd_lo, spd_hi)
+        spd0 = torch.where(torch.rand(n, device=dev, generator=self.gen) < 0.35, spd_lo, spd_hi)
 
         q0 = _ship_quat_batch_t(yaw0, pitch0, roll0, invert_180=self.invert_180)
         R0 = _quat_to_mat_t(q0)
@@ -232,21 +253,27 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         err_ay = (accel_mean[:, 1] - self.cmd_accel_xy[:, 1]).abs()
         err_r = self.omega_b[:, 2].abs()
 
-        # 8-direction balanced high-agility overload tracking:
-        # Boost push-down (cmd_ay < -1.0) by 1.45x to overcome natural positive-AoA lift,
-        # and boost 2D diagonal combined turns + high lateral turns so all 8 directions are strong & symmetric!
-        is_diag = (self.cmd_accel_xy[:, 0].abs() > 1.5) & (self.cmd_accel_xy[:, 1].abs() > 1.5)
-        is_push_dn = self.cmd_accel_xy[:, 1] < -1.0
-        w_ax = torch.where(is_diag, 1.25, torch.where(self.cmd_accel_xy[:, 0].abs() > 2.5, 1.15, 1.0))
-        w_ay = torch.where(is_push_dn, 1.45, 1.0) * torch.where(is_diag, 1.20, 1.0)
+        # v4 Smooth Cardinal-Priority + Disk-Bounded 8-Direction Overload Tracking:
+        # Diagonality factor d_diag = |sin(2*theta)| in [0, 1]: 0 on cardinal axes/hold, 1 on 45-deg diagonals.
+        # Completely smooth & symmetric (zero discontinuous cliff) so visual outer-loop tracking is crisp & linear:
+        #   - Cardinal axes (UP/DOWN/LEFT/RIGHT) & Hold: w_dir = 1.15 (pure lateral gets +0.08 -> 1.23)
+        #   - 45-deg Diagonals (UL/UR/DL/DR): w_dir = 0.85 (learns all 8 directions without weakening lateral/hold)
+        cx_abs = self.cmd_accel_xy[:, 0].abs()
+        cy_abs = self.cmd_accel_xy[:, 1].abs()
+        r2_cmd = cx_abs * cx_abs + cy_abs * cy_abs
+        d_diag = (2.0 * cx_abs * cy_abs) / (r2_cmd + 1.0e-4)
+        w_dir = 1.15 - 0.30 * d_diag
+        w_lat_pure = (cx_abs * cx_abs) / (r2_cmd + 0.25)
+        w_ax = w_dir + 0.08 * w_lat_pure
+        w_ay = w_dir
         r_ax = w_ax * (2.6 * torch.exp(-((err_ax / 1.80) ** 2)) - 0.38 * err_ax.clamp(max=12.0))
         r_ay = w_ay * (2.6 * torch.exp(-((err_ay / 1.80) ** 2)) - 0.38 * err_ay.clamp(max=12.0))
-        # Keep roll well controlled without starving aggressive lateral turns
-        r_roll = 0.85 * torch.exp(-((err_r / 0.30) ** 2)) - 0.14 * err_r.clamp(max=4.0) - 0.15 * (self.last_g_body[:, 0] ** 2)
+        # Strict roll lock matching v1 stability without starving lateral authority
+        r_roll = 0.90 * torch.exp(-((err_r / 0.30) ** 2)) - 0.15 * err_r.clamp(max=4.0) - 0.16 * (self.last_g_body[:, 0] ** 2)
 
         da2 = ((act - self.prev_action) ** 2).sum(dim=-1)
         a2 = (act ** 2).sum(dim=-1)
-        r_smooth = -0.010 * da2 - 0.0005 * a2
+        r_smooth = -0.012 * da2 - 0.0012 * a2
 
         R_end = _quat_to_mat_t(self.q_bw)
         wind_end = self._wind_at(self.sim_time)
@@ -254,7 +281,7 @@ class InnerLoopOverloadEnv(GpuDartVecEnv):
         aoa_deg = torch.atan2(-v_air_b[:, 1], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
         beta_deg = torch.atan2(v_air_b[:, 0], (-v_air_b[:, 2]).clamp(min=1.0)).abs() * (180.0 / math.pi)
         total_ang = torch.hypot(aoa_deg, beta_deg)
-        r_stall = -0.025 * (total_ang - 30.0).clamp(min=0.0)
+        r_stall = -0.028 * (total_ang - 28.0).clamp(min=0.0)
 
         nonfinite = (
             (~torch.isfinite(self.x_com).all(dim=-1))
