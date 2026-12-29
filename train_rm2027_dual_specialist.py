@@ -74,6 +74,10 @@ def _eval_teacher_mode(
     for _ in range(180):
         ot = teacher_rms.normalize(_build_teacher_obs(env, obs["critic"]))
         act = torch.clamp(net.action_net(net.policy_net(ot)), -1.0, 1.0)
+        if target_mode == "base":
+            # Prevent blind-phase lateral cheating so Base Teacher matches pure-vision Student observability
+            seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
+            act = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
         obs, _, dones, info = env.step(act)
         if dones.any():
             d_ids = torch.nonzero(dones, as_tuple=False).squeeze(-1).cpu().numpy()
@@ -177,7 +181,13 @@ def _train_teacher_for_target(
                     ot = t_rms.normalize(t_obs)
                     act, logp, _, val = net.get_action_and_value(ot, ot)
                     buf_obs[t] = ot; buf_act[t] = act; buf_logp[t] = logp; buf_val[t] = val
-                    obs, rew, dones, info = env.step(act)
+                    act_exec = act
+                    if target_mode == "base":
+                        # Zero lateral command before green LED is seen so Base Teacher cannot cheat with privileged
+                        # blind-phase yaw/wind knowledge, making its trajectories 100% imitable by the pure-vision Student!
+                        seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
+                        act_exec = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
+                    obs, rew, dones, info = env.step(act_exec)
                     if "trunc_ids" in info and "trunc_critic_obs" in info:
                         t_ids = info["trunc_ids"]
                         tc_full = torch.cat((info["trunc_critic_obs"], _extract_extra_priv(env)[t_ids]), dim=-1)

@@ -331,11 +331,11 @@ class OuterLoopGuidedEnv:
 
         obs, rew, dones, info = self.env.step(fin_act)
         if self.feature_version >= 3:
-            # Outer-loop smoothness + light command-energy regularization:
-            # suppresses 20ms non-minimum-phase oscillation and prevents privileged teachers / students
-            # from learning violent bang-bang (|act|~0.58) trajectories that fail under real vision delay & noise.
+            # Outer-loop smoothness + command-energy regularization:
+            # suppresses 20ms non-minimum-phase oscillation and forces both privileged Teachers and Students
+            # into calm, proportional (|act|~0.30) high-tolerance arcs that transfer cleanly to real vision.
             ocmd_sq = (cmd_norm ** 2).sum(dim=-1)
-            rew = rew - torch.where((~was_on_rail) & (~dones), 0.06 * d_ocmd_sq + 0.025 * ocmd_sq, torch.zeros_like(rew))
+            rew = rew - torch.where((~was_on_rail) & (~dones), 0.08 * d_ocmd_sq + 0.05 * ocmd_sq, torch.zeros_like(rew))
         if self.feature_version >= 2:
             self._update_onboard_memory()
             if "trunc_ids" in info and "trunc_critic_obs" in info:
