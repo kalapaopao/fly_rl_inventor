@@ -331,7 +331,7 @@ def _train_student_for_target(
         d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
 
         dagger_envs = min(4096, n_envs)
-        dagger_steps_per_round = 96
+        dagger_steps_per_round = 128 if target_mode == "base" else 96
         dagger_warmup_steps = 160
         env_d = OuterLoopGuidedEnv(
             inner_ckpt_path=inner_ckpt, num_envs=dagger_envs, device="cuda",
@@ -457,13 +457,18 @@ def _train_student_for_target(
     obs = env.reset_all()
     num_steps = 0; last_eval = 0; best_plate = best_d_plate; best_rew = -1e9; it = 0
     no_improve_evals = 0
+    lr_leg_start = 0
+    lr_leg_peak = ppo_lr_init
+    lr_floor = 4.5e-5
     t0 = time.perf_counter()
 
     try:
         while num_steps < ppo_steps:
             it += 1
             frac = min(1.0, num_steps / max(ppo_steps, 1))
-            lr_now = 1.5e-5 + 0.5 * (ppo_lr_init - 1.5e-5) * (1.0 + math.cos(math.pi * frac))
+            leg_span = max(ppo_steps - lr_leg_start, 1)
+            leg_frac = min(1.0, max(0.0, (num_steps - lr_leg_start) / leg_span))
+            lr_now = lr_floor + 0.5 * (lr_leg_peak - lr_floor) * (1.0 + math.cos(math.pi * leg_frac))
             # Anneal Teacher BC anchor cleanly to 0.0 over first bc_anneal_frac of Phase C
             # so pure-vision Student Actor breaks free from privileged-Teacher averaging bias!
             if bc_anneal_frac <= 0.0 or frac >= bc_anneal_frac:
@@ -513,7 +518,7 @@ def _train_student_for_target(
             f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            critic_only = it <= 25
+            critic_only = it <= (10 if (resume_student_ckpt is not None and resume_student_ckpt.exists()) else 25)
             for _ in range(ppo_c_epochs):
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, ppo_mb):
@@ -566,9 +571,11 @@ def _train_student_for_target(
                     break
                 max_ppo_steps = max(ppo_steps * 2, 600_000_000)
                 if num_steps >= ppo_steps and best_plate < 95.0 and no_improve_evals < 5 and ppo_steps < max_ppo_steps:
+                    lr_leg_start = num_steps
+                    lr_leg_peak = max(9.0e-5, lr_floor * 2.0)
                     ppo_steps = min(max_ppo_steps, ppo_steps + 80_000_000)
                     print(
-                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps!",
+                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps (lr refresh -> {lr_leg_peak:.1e})!",
                         flush=True,
                     )
             if STOP_FLAG_PATH.exists():
