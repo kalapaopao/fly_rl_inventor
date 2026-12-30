@@ -529,10 +529,10 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = (7.0e-5 if is_resume else (2.6e-4 if n_envs >= 32768 else (2.2e-4 if n_envs >= 16384 else 1.8e-4)))
-    ent_coef_c = 0.0002 if is_resume else 0.0008
+    ppo_lr_init = (7.5e-5 if is_resume else (1.2e-4 if n_envs >= 16384 else 1.0e-4))
+    ent_coef_c = 0.0003 if is_resume else 0.0008
     std_min_c = math.log(0.04 if is_resume else 0.05)
-    std_max_c = math.log(0.12 if is_resume else 0.25)
+    std_max_c = math.log(0.14 if is_resume else 0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
     ppo_mb = min(16384, max(4096, n_envs // 4))
@@ -644,8 +644,17 @@ def _train_student_for_target(
             f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            critic_only = it <= (10 if (resume_student_ckpt is not None and resume_student_ckpt.exists()) else 25)
+            critic_warmup_iters = 10 if is_resume else 25
+            critic_only = it <= critic_warmup_iters
+            # Linear actor LR warmup over first 20 actor-update iterations so fresh Adam never shocks a 66% DAgger policy!
+            if not critic_only and it <= critic_warmup_iters + 20:
+                warm_scale = 0.05 + 0.95 * ((it - critic_warmup_iters) / 20.0)
+                for pg in opt.param_groups:
+                    pg["lr"] = lr_now * warm_scale
+            kl_stop = False
             for _ in range(ppo_c_epochs):
+                if kl_stop:
+                    break
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, ppo_mb):
                     idx = perm[s : s + ppo_mb]
@@ -655,7 +664,13 @@ def _train_student_for_target(
                     if critic_only:
                         loss = 0.5 * vl
                     else:
-                        ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
+                        log_r = (nlp - f_lp[idx]).clamp(-20.0, 20.0)
+                        ratio = torch.exp(log_r)
+                        with torch.no_grad():
+                            approx_kl = ((ratio - 1.0) - log_r).mean().item()
+                        if approx_kl > 0.015:
+                            kl_stop = True
+                            break
                         pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.85, 1.15) * f_adv[idx]).mean()
                         if bc_now > 0.0:
                             ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
