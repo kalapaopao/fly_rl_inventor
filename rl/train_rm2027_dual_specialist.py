@@ -116,9 +116,9 @@ def _train_teacher_for_target(
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     n_steps = 16
-    batch_size = min(8192, max(4096, n_envs // 4))
-    ppo_epochs = 6 if n_envs >= 16384 else 5
-    eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
+    batch_size = min(16384, max(4096, n_envs // 4))
+    ppo_epochs = 5 if n_envs >= 32768 else (6 if n_envs >= 16384 else 5)
+    eval_interval = 25_000_000 if n_envs >= 32768 else (15_000_000 if n_envs >= 16384 else 10_000_000)
 
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
@@ -155,7 +155,7 @@ def _train_teacher_for_target(
         else:
             net.log_std.data.fill_(math.log(0.12))
         print(f"  [WARM-START TEACHER] Loaded weights+critic+rms from {init_teacher_ckpt}", flush=True)
-    base_lr = 1.6e-4 if init_teacher_ckpt else (4e-4 if n_envs >= 16384 else 3e-4)
+    base_lr = (2.2e-4 if n_envs >= 32768 else 1.6e-4) if init_teacher_ckpt else (4.5e-4 if n_envs >= 32768 else (4e-4 if n_envs >= 16384 else 3e-4))
     opt = torch.optim.Adam(net.parameters(), lr=base_lr, eps=1e-5)
 
     B, T = n_envs, n_steps
@@ -422,7 +422,7 @@ def _train_student_for_target(
         d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
         d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
 
-        dagger_envs = min(4096, n_envs)
+        dagger_envs = min(16384, n_envs)
         dagger_steps_per_round = 128 if target_mode == "base" else 96
         dagger_warmup_steps = 160
         env_d = OuterLoopGuidedEnv(
@@ -433,7 +433,8 @@ def _train_student_for_target(
             feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
         )
         _configure_target_speed(env_d, target_mode)
-        max_buf = 1_200_000
+        max_buf = 2_000_000 if dagger_envs >= 8192 else 1_200_000
+        dagger_mb = 8192 if dagger_envs >= 8192 else 4096
         b_obs = torch.zeros((max_buf, actor_dim), device=device, dtype=torch.float16)
         b_ta = torch.zeros((max_buf, 2), device=device, dtype=torch.float32)
         b_aux = torch.zeros((max_buf, 18), device=device, dtype=torch.float16)
@@ -489,7 +490,7 @@ def _train_student_for_target(
                 if b_sz > 8192:
                     net.train(); aux_head.train()
                     for _ in range(180):
-                        idx = torch.randint(0, b_sz, (4096,), device=device)
+                        idx = torch.randint(0, b_sz, (dagger_mb,), device=device)
                         h = net.policy_net(b_obs[idx].to(torch.float32))
                         pa = torch.clamp(net.action_net(h), -1.0, 1.0)
                         loss = F.smooth_l1_loss(pa, b_ta[idx], beta=0.05) + 0.15 * F.smooth_l1_loss(aux_head(h), b_aux[idx].to(torch.float32), beta=0.2)
@@ -528,15 +529,15 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = (7.0e-5 if is_resume else (2.2e-4 if n_envs >= 16384 else 1.8e-4))
+    ppo_lr_init = (7.0e-5 if is_resume else (2.6e-4 if n_envs >= 32768 else (2.2e-4 if n_envs >= 16384 else 1.8e-4)))
     ent_coef_c = 0.0002 if is_resume else 0.0008
     std_min_c = math.log(0.04 if is_resume else 0.05)
     std_max_c = math.log(0.12 if is_resume else 0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
-    ppo_mb = min(8192, max(4096, n_envs // 4))
-    ppo_c_epochs = 6 if n_envs >= 16384 else 5
-    ppo_eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
+    ppo_mb = min(16384, max(4096, n_envs // 4))
+    ppo_c_epochs = 5 if n_envs >= 32768 else (6 if n_envs >= 16384 else 5)
+    ppo_eval_interval = 25_000_000 if n_envs >= 32768 else (15_000_000 if n_envs >= 16384 else 10_000_000)
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
     buf_oc = torch.zeros((T, B, critic_dim), device=device)
     buf_ta = torch.zeros((T, B, 2), device=device)
