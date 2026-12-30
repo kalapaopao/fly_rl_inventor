@@ -21,11 +21,11 @@
 ## 🎬 演示视频
 
 <div align="center">
-  <a href="docs/vedio/放到仓库主页的视频.mp4" title="点击查看高清原视频 (1448×848 60fps)">
+  <a href="docs/vedio/放到仓库主页的视频.mp4" title="点击查看高清原视频 (1266×700 60fps)">
     <img src="docs/vedio/demo.gif" alt="Fly RL Inventor 飞行演示" width="820" />
   </a>
   <br/>
-  <sub>▲ 实时演示动图（自动循环播放） · <a href="docs/vedio/放到仓库主页的视频.mp4">点击查看高清原版 MP4（1448×848 · 60 FPS · 2.5 MB）</a></sub>
+  <sub>▲ 实时演示动图（自动循环播放） · <a href="docs/vedio/放到仓库主页的视频.mp4">点击查看高清原版 MP4（1266×700 · 60 FPS · 1.4 MB）</a></sub>
 </div>
 
 ---
