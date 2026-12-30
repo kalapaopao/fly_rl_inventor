@@ -5,8 +5,8 @@
 # ---- 曝光与增益（与 front_camera.json / 采集工具统一 1500us 低曝光，防拖影 + 凸显灯条与绿圆灯）----
 exposure_mode: manual
 manual_exposure_us: 1500
-# 1024=1x 原始低噪，2048=2x 轻微提亮；dgain/ispgain 保持 1024
-manual_analog_gain_x1024: 2048
+# 1024=1x 原始最低底噪（推荐，大幅减少关 TNR 后的暗部动态噪点）；2048=2x 提亮；dgain/ispgain 保持 1024
+manual_analog_gain_x1024: 1024
 manual_digital_gain_x1024: 1024
 manual_isp_gain_x1024: 1024
 
@@ -24,8 +24,8 @@ black_level_b: 256
 tnr_enable: false
 
 # ---- 网页预览与零丢帧录像（为 128MB 内存与 SD 卡带宽留足余量）----
-# 75 = 单帧约 20~28KB，既能看清目标又将 SD 写入降至 ~0.65MB/s（有效范围 50..95）
-jpeg_quality: 75
+# 85 = 边缘更清晰少发糊（单帧约 30~45KB，SD 写入仍仅 ~1.0MB/s；有效范围 50..95）
+jpeg_quality: 85
 # 录像/编码抽帧步长：3 = 80/3 ≈ 26.7fps 连续完整录像（不影响 80fps 视觉识别与 50Hz RL 控制！）
 # 如需 40fps 可改为 2；默认 3 在内存带宽与防丢段完整性上余量最大
 record_stride: 3
@@ -66,16 +66,32 @@ cam_fy: 755.4
 cam_cx: 660.3
 cam_cy: 372.2
 
-# ---- 强化学习策略推理（50Hz 常驻运行）----
+# ---- 强化学习双目标策略推理（50Hz 常驻运行，v4-Max ④号小脑 基地+前哨自动测速切换）----
 rl_enable: true
-rl_model: best_hier_v3.rlp
+# 基地打击模型（v4-Max 82.60% 顶板 / 99.50% 建筑，初速 ~18.8 m/s）
+rl_model: rm2027_base.rlp
+# 前哨打击模型（v4-Max 84.30% 顶板 / 95.30% 建筑，初速 ~14.35 m/s）
+rl_model_outpost: rm2027_outpost.rlp
+# 目标切换模式：auto（按离轨初速/自由飞行气动阻力自动锁存切换）| base（强制基地）| outpost（强制前哨）
+rl_target_mode: auto
+# 待机/离轨前默认加载的目标：base | outpost
+rl_default_target: base
+# 自动切换阈值 1（无 ±16g 饱和的高量程 IMU 导轨积分初速阈值，m/s）：< 16.5 切前哨，>= 16.5 切基地
+rl_speed_thresh_m_s: 16.5
+# 自动切换阈值 2（适配 ±16g ICM-42688-P：离轨后两段式气动阻力检测 a_drag ∝ v²，首帧 20~40ms 秒切 + 4帧锁存，绝不饱和！）
+# 2,000场满随机实测：前哨 2.31~4.06 m/s²（中位 3.07），基地 4.14~6.74 m/s²（中位 5.26），4.10 阈值区分率 100.0%！
+# 实飞后可看 flight_logs/vision_rl.csv 的 drag_win 列微调
+rl_drag_thresh_m_s2: 4.10
+# 最小有效飞行阻力门槛（防桌面静态测试 az≈0 误锁前哨）
+rl_drag_min_m_s2: 1.20
 
-# ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32）与触发式黑匣子落盘 ----
+# ---- 双向 UART v2.1（/dev/ttyS1 <-> STM32，高刷低延迟配置）与触发式黑匣子落盘 ----
 uart_enable: true
 uart_device: /dev/ttyS1
-# 与电控波特率一致即可（推荐 460800：58B 上行仅 1.26ms、28B 下行仅 0.61ms，留足 3 倍余量；支持 115200 / 230400 / 460800 / 921600）
-uart_baud: 460800
-uart_rate_hz: 50
+# 推荐 921600（58B 上行 200Hz 仅 0.63ms/帧、28B 下行 100Hz 仅 0.30ms/帧，总线占用 <16%；如线长干扰大可双端同降 460800）
+uart_baud: 921600
+# Nano -> STM32 下发频率（Hz）：RL 外环推理严格保持 50Hz 对齐训练滑窗，串口按 100Hz 刷新下发以降低丢包恢复延迟
+uart_rate_hz: 100
 # true = 触发期间把 100Hz STM32 遥测 + 50Hz 视觉/RL + 视频帧时间戳同步落盘到 flight_logs/
 flight_log_enable: true
 # true = 电控触发模式（识别与 RL 全程常驻；第1次触发开始录像+采数据，第2次触发或满 max_record_s 自动收尾保存）

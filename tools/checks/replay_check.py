@@ -17,6 +17,12 @@ Exit codes: 0 = all checks passed, 1 = a check failed, 2 = data is incomplete
 (missing frame record or missing image file), so a caller can distinguish a
 broken recording from a mere mismatch.
 """
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parent.parent.parent
+for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui', _REPO_ROOT / 'scripts'):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 # Standalone tool: preserve project imports after directory organization.
 import sys as _sys

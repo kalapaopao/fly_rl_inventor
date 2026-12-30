@@ -17,7 +17,7 @@ void InnerLoop_Init(InnerLoopCtrl_t *ctrl) {
     ctrl->g_body[1] = -1.0f; /* Level upright: gravity points along -Y in base_link (+Y up) */
     ctrl->g_body[2] = 0.0f;
 
-    ctrl->angle_limit_deg = 25.0f; /* Match hardware mechanical limit (simulation DR covers 18~30 deg) */
+    ctrl->angle_limit_deg = 60.0f; /* Matches v4-Max training limit (60 deg); clamp lower only if linkage mechanically hits stop */
     ctrl->pwm_center_us   = 1500.0f;
     ctrl->pwm_us_per_deg  = 11.111111f; /* 500 us / 45 deg; calibrate on your PTK 7350MG-D linkage! */
     for (int i = 0; i < 4; ++i) {
@@ -29,9 +29,10 @@ void InnerLoop_Init(InnerLoopCtrl_t *ctrl) {
 void InnerLoop_ResetFlight(InnerLoopCtrl_t *ctrl) {
     memset(ctrl->obs_hist, 0, sizeof(ctrl->obs_hist));
     memset(ctrl->prev_act, 0, sizeof(ctrl->prev_act));
-    ctrl->obs_initialized = 0;
-    ctrl->v_launch_est    = 0.0f;
-    ctrl->drag_decel_ema  = 0.0f;
+    ctrl->obs_initialized     = 0;
+    ctrl->rail_launch_started = 0;
+    ctrl->v_launch_est        = 0.0f;
+    ctrl->drag_decel_ema      = 0.0f;
 }
 
 /* Lightweight Mahony-style 6-axis attitude & gravity estimator in base_link (+X right, +Y up, -Z nose).
@@ -108,12 +109,18 @@ void InnerLoop_UpdateIMU200Hz(
 
     /* Environment & launch estimators (matches outer_loop_env.py) */
     if (on_rail) {
-        /* Forward acceleration is along -Z, so forward specific force is -accel_z */
+        /* Forward acceleration is along -Z, so forward specific force is -accel_z.
+         * Gate launch start at 35 m/s^2 so sitting idle on 33-deg rail (-az ~ 5.34 m/s^2)
+         * never drifts v_launch_est or pollutes the 6-frame RL history with static 1g. */
         float fwd_acc = -accel_m_s2[2];
-        if (fwd_acc > 1.5f) {
+        if (fwd_acc >= 35.0f) {
+            ctrl->rail_launch_started = 1;
+        }
+        if (ctrl->rail_launch_started && fwd_acc > 1.5f) {
             ctrl->v_launch_est += fwd_acc * dt_s;
         }
     } else {
+        ctrl->rail_launch_started = 1;
         /* Free-flight axial drag deceleration (+Z specific force) EMA */
         float alpha = clampf(dt_s / 0.12f, 0.0f, 1.0f);
         ctrl->drag_decel_ema += alpha * (accel_m_s2[2] - ctrl->drag_decel_ema);
@@ -190,7 +197,23 @@ void InnerLoop_Step50Hz(
     float out_fin_deg[4],
     uint16_t out_pwm_us[4])
 {
-    _push_obs_frame(ctrl, gyro_rad_s, accel_m_s2, ax_cmd_m_s2, ay_cmd_m_s2);
+    float eff_accel[3] = { accel_m_s2[0], accel_m_s2[1], accel_m_s2[2] };
+    if (on_rail) {
+        if (-accel_m_s2[2] >= 35.0f) {
+            ctrl->rail_launch_started = 1;
+        }
+        if (!ctrl->rail_launch_started) {
+            /* Keep 6-frame inner history aligned with GPU t=0 zero-accel baseline while idle on rail */
+            eff_accel[0] = 0.0f;
+            eff_accel[1] = 0.0f;
+            eff_accel[2] = 0.0f;
+            ctrl->obs_initialized = 0;
+        }
+    } else {
+        ctrl->rail_launch_started = 1;
+    }
+
+    _push_obs_frame(ctrl, gyro_rad_s, eff_accel, ax_cmd_m_s2, ay_cmd_m_s2);
 
     if (on_rail) {
         /* Lock fins at aerodynamic neutral while on launch rail */

@@ -1,4 +1,10 @@
 """Menu routing + CAD-aero provenance/independence. No training or checkpoint IO."""
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parent.parent.parent
+for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui', _REPO_ROOT / 'scripts'):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 from pathlib import Path
 import argparse,hashlib,json,os,sys,tempfile
 from unittest.mock import patch

@@ -43,6 +43,7 @@ typedef struct {
     float obs_hist[INNER_OBS_STACK][INNER_OBS_FRAME_DIM];
     float prev_act[INNER_ACTION_DIM];
     uint8_t obs_initialized;
+    uint8_t rail_launch_started; /* 0 while sitting idle on rail (holds zero-accel t=0 history), 1 once catapult -az>=35 m/s^2 */
 
     /* Mechanical zero-lift (flow_aligned) trim per servo (deg) & limit (deg) */
     float fin_trim_deg[4];

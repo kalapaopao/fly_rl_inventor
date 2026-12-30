@@ -152,10 +152,10 @@ double writer_nominal_fps = 26.667;
 int writer_mcu_sync_fd = -1;
 int writer_vis_sync_fd = -1;
 
-// Fixed-size pre-allocated 2.5s Vision/RL CSV pre-roll (128 * 384B = 48 KB static RAM, 0 heap allocs)
+// Fixed-size pre-allocated 2.5s Vision/RL CSV pre-roll (128 * 448B = 56 KB static RAM, 0 heap allocs)
 struct VisPrerollRing {
     static constexpr size_t kCap = 128;
-    static constexpr size_t kRowMax = 384;
+    static constexpr size_t kRowMax = 448;
     char rows[kCap][kRowMax]{};
     uint16_t lens[kCap]{};
     size_t head = 0;
@@ -637,9 +637,15 @@ int main(int argc, char** argv) {
     bool trigger_mode = true;
     unsigned trigger_cooldown_s = 5;
     unsigned max_record_s = 30;
-    unsigned uart_baud = 460800, uart_rate_hz = 50;
+    unsigned uart_baud = 921600, uart_rate_hz = 100;
     const char* uart_dev = getenv("UART_DEVICE") ? getenv("UART_DEVICE") : "/dev/ttyS1";
     const char* rl_model_path = getenv("RL_MODEL_PATH") ? getenv("RL_MODEL_PATH") : "";
+    const char* rl_outpost_model_path = getenv("RL_OUTPOST_MODEL_PATH") ? getenv("RL_OUTPOST_MODEL_PATH") : "";
+    const char* rl_target_mode_env = getenv("RL_TARGET_MODE") ? getenv("RL_TARGET_MODE") : "auto";
+    const char* rl_default_target_env = getenv("RL_DEFAULT_TARGET") ? getenv("RL_DEFAULT_TARGET") : "base";
+    float rl_speed_thresh_m_s = 16.5f;
+    float rl_drag_thresh_m_s2 = 4.10f;
+    float rl_drag_min_m_s2 = 1.20f;
     const char* flight_log_root = getenv("FLIGHT_LOG_ROOT") ? getenv("FLIGHT_LOG_ROOT") : "/root/rl_vision_deploy/flight_logs";
     const char* trigger_file = getenv("TRIGGER_FILE") ? getenv("TRIGGER_FILE") : "/tmp/rl_vision_trigger";
     if (!env_flag("UART_ENABLE", true, uart_enable) ||
@@ -647,9 +653,12 @@ int main(int argc, char** argv) {
         !env_flag("TRIGGER_MODE", true, trigger_mode) ||
         !env_u32("TRIGGER_COOLDOWN_S", 5, 0, 3600, trigger_cooldown_s) ||
         !env_u32("MAX_RECORD_S", 30, 3, 600, max_record_s) ||
-        !env_u32("UART_BAUD", 460800, 9600, 4000000, uart_baud) ||
-        !env_u32("UART_RATE_HZ", 50, 1, 200, uart_rate_hz)) {
-        fprintf(stderr, "Invalid UART env parameter\n");
+        !env_u32("UART_BAUD", 921600, 9600, 4000000, uart_baud) ||
+        !env_u32("UART_RATE_HZ", 100, 1, 200, uart_rate_hz) ||
+        !env_f32("RL_SPEED_THRESH_M_S", 16.5f, 8.0f, 30.0f, rl_speed_thresh_m_s) ||
+        !env_f32("RL_DRAG_THRESH_M_S2", 4.10f, 1.0f, 15.0f, rl_drag_thresh_m_s2) ||
+        !env_f32("RL_DRAG_MIN_M_S2", 1.20f, 0.2f, 5.0f, rl_drag_min_m_s2)) {
+        fprintf(stderr, "Invalid UART/RL env parameter\n");
         return 2;
     }
     if (recording_enabled) {
@@ -695,17 +704,44 @@ int main(int argc, char** argv) {
         AviMjpegWriter::repair_directory_tree(cli_record_dir, nominal_rec_fps);
     }
 
-    // 1. Load RL Policy if enabled
+    // 1. Load Dual-Target RL Policy (Base + optional Outpost) & Launch-Speed Switcher
     rl_vision::RlPolicyRunner policy;
+    rl_vision::TargetSwitchConfig sw_cfg{};
+    if (!strcasecmp(rl_target_mode_env, "base")) {
+        sw_cfg.mode = rl_vision::TargetSwitchMode::kForceBase;
+    } else if (!strcasecmp(rl_target_mode_env, "outpost")) {
+        sw_cfg.mode = rl_vision::TargetSwitchMode::kForceOutpost;
+    } else {
+        sw_cfg.mode = rl_vision::TargetSwitchMode::kAuto;
+    }
+    sw_cfg.default_target = !strcasecmp(rl_default_target_env, "outpost")
+        ? rl_vision::TargetModel::kOutpost : rl_vision::TargetModel::kBase;
+    sw_cfg.speed_thresh_m_s = rl_speed_thresh_m_s;
+    sw_cfg.drag_thresh_m_s2 = rl_drag_thresh_m_s2;
+    sw_cfg.drag_min_valid_m_s2 = rl_drag_min_m_s2;
+    rl_vision::RlTargetSwitcher target_switcher(sw_cfg);
+
     if (g_rl_on) {
         std::string err;
         if (!rl_model_path || !*rl_model_path || !policy.load(rl_model_path, &err)) {
             fprintf(stderr, "RL_POLICY_LOAD_FAILED: %s\n", err.c_str());
             return 3;
         }
+        if (rl_outpost_model_path && *rl_outpost_model_path) {
+            if (!policy.load_outpost(rl_outpost_model_path, &err)) {
+                fprintf(stderr, "RL_OUTPOST_LOAD_FAILED: %s\n", err.c_str());
+                return 3;
+            }
+        }
+        policy.set_active_target(target_switcher.state().active);
         const auto& pm = policy.meta();
-        printf("RL_POLICY_READY model=%s fv=%u outer=%u->%u->2 inner=%u->%u->4 mixer=v%u limit=%.1fdeg\n",
-               rl_model_path, pm.outer_feature_version,
+        printf("RL_POLICY_READY base=%s outpost=%s mode=%s default=%s drag_thr=%.2fm/s2 speed_thr=%.1fm/s "
+               "fv=%u outer=%u->%u->2 inner=%u->%u->4 mixer=v%u limit=%.1fdeg\n",
+               rl_model_path,
+               policy.has_outpost() ? rl_outpost_model_path : "(none)",
+               rl_target_mode_env, rl_default_target_env,
+               rl_drag_thresh_m_s2, rl_speed_thresh_m_s,
+               pm.outer_feature_version,
                pm.outer_actor_dim, pm.outer_hidden_dim,
                pm.inner_actor_dim, pm.inner_hidden_dim,
                pm.mixer_version, pm.servo_limit_deg);
@@ -773,7 +809,8 @@ int main(int argc, char** argv) {
         "nano_us,frame_id,tx_seq,on_rail,vis_us,rl_us,det,locked,u_px,v_px,r_px,area_px,core_px,"
         "dx,dy,vdx,vdy,r_norm,age_norm,t_air_norm,drag_ema,lam_dot_x,lam_dot_y,vis_r_dot,plate_dx,plate_dy,"
         "outer_x,outer_y,act_p,act_y,act_r,act_w,fin_cmd0,fin_cmd1,fin_cmd2,fin_cmd3,"
-        "yolo_fps,yolo_ms,yolo_boxes,yolo_max_conf,yolo_verified,target_switched\n";
+        "yolo_fps,yolo_ms,yolo_boxes,yolo_max_conf,yolo_verified,target_switched,"
+        "target_id,target_latched,drag_win,v_est\n";
 
     auto start_recording_session = [&](double t_now, const char* prefix, const std::string& fixed_dir = "") {
         mkdir(flight_log_root, 0755);
@@ -950,14 +987,21 @@ int main(int argc, char** argv) {
     unsigned long det_calls = 0, det_hits = 0, rl_steps = 0, flush_tick = 0;
     double vis_ms_sum = 0.0, rl_ms_sum = 0.0, last_vis_us = 0.0;
     uint64_t firstpts = 0, lastpts = 0, last_win_pts = 0;
-    double start = now_s(), report = start, next_rl_t = start;
+    double start = now_s(), report = start, next_rl_t = start, next_tx_t = start;
     unsigned long last_encoded = 0, last_frame_count = 0;
     bool diag_applied = false, tuning_failed = false, manual_started = false;
     uint8_t uart_seq = 0;
-    const double rl_dt = 1.0 / static_cast<double>(uart_rate_hz);
+    constexpr double rl_dt = 0.02;  // Exact 50Hz RL inference cadence (matches trained obs_stack dt=20ms!)
+    const double tx_dt = 1.0 / static_cast<double>(uart_rate_hz);  // High-rate CMD 0x05 TX (default 100Hz = 10ms)
 
     rl_vision::VisionFrameOutput last_vout{};
     rl_vision::RlPolicyOutput last_rout{};
+    rl_vision::TargetSwitchState last_sw_state = target_switcher.state();
+    bool prev_rl_on_rail = false;
+    bool had_free_flight = false;
+    bool has_prev_mcu_us = false;
+    uint32_t prev_mcu_us = 0;
+    float last_cmd_ax = 0.0f, last_cmd_ay = 0.0f;
 
     while (running) {
         VIDEO_FRAME_INFO_S frame{};
@@ -1024,6 +1068,7 @@ int main(int argc, char** argv) {
             last_win_pts = firstpts;
             report = t;
             next_rl_t = t;
+            next_tx_t = t;
             // Start manual recording session right after 4s ISP/clock settle so AVI FPS is steady
             if (!trigger_mode && !manual_started) {
                 manual_started = true;
@@ -1108,8 +1153,38 @@ int main(int argc, char** argv) {
             CVI_VI_ReleaseChnFrame(0, 0, &frame);
         }
 
-        // Poll STM32 UART RX (logs every 100Hz CMD 0x02 frame or buffers 2.5s pre-roll in fixed RAM)
-        if (uart.is_open()) uart.poll_rx(mcu_csv, t_us);
+        // Poll STM32 UART RX (200Hz CMD 0x02 v2.1 -> feeds RlTargetSwitcher at full 200Hz for ~15-45ms lock!)
+        if (uart.is_open()) {
+            uart.poll_rx_cb(mcu_csv, t_us, [&](const rl_vision::uart_v2::McuStatePayload& mcu) {
+                float dt_imu = 0.005f;  // Default 200Hz
+                if (has_prev_mcu_us) {
+                    const uint32_t du = mcu.mcu_us - prev_mcu_us;
+                    if (du >= 1000u && du <= 100000u) {
+                        dt_imu = static_cast<float>(du) * 1e-6f;
+                    }
+                }
+                prev_mcu_us = mcu.mcu_us;
+                has_prev_mcu_us = true;
+
+                const rl_vision::ImuSample imu_hi = rl_vision::mcu_payload_to_imu(mcu);
+                const bool mcu_on_rail = ((mcu.flags & 0x01u) != 0);
+                vision.update_gyro_hint(imu_hi.gyro_rad_s[0], imu_hi.gyro_rad_s[1], imu_hi.gyro_rad_s[2]);
+
+                if (g_rl_on && policy.is_loaded()) {
+                    last_sw_state = target_switcher.update(imu_hi, mcu_on_rail, dt_imu);
+                    policy.set_active_target(last_sw_state.active);
+                    if (last_sw_state.just_latched) {
+                        printf("RL_TARGET_LATCHED target=%s reason=%s drag_win=%.2fm/s2 v_est=%.2fm/s rail_v=%.2fm/s sat=%d\n",
+                               rl_vision::target_model_name(policy.active_target()),
+                               rl_vision::target_switch_reason_name(last_sw_state.reason),
+                               last_sw_state.drag_win_avg_m_s2,
+                               last_sw_state.v_est_m_s,
+                               last_sw_state.rail_v_int_m_s,
+                               last_sw_state.rail_saturated ? 1 : 0);
+                    }
+                }
+            });
+        }
 
         // Defensive Trigger State Machine (CMD 0x02 flags bit5 rising edge OR /tmp/rl_vision_trigger)
         if (trigger_mode) {
@@ -1158,7 +1233,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 50Hz Outer-Loop RL Policy inference + Dual-Loop UART v2.2 CMD 0x05 TX + vision_rl.csv logging
+        // 50Hz Exact Outer-Loop RL Policy inference + immediate CMD 0x05 TX + vision_rl.csv logging
+        bool sent_cmd_this_iter = false;
         if (g_rl_on && policy.is_loaded() && t >= next_rl_t) {
             while (next_rl_t <= t) next_rl_t += rl_dt;
             rl_vision::ImuSample imu{};
@@ -1169,7 +1245,20 @@ int main(int argc, char** argv) {
                 vision.update_gyro_hint(imu.gyro_rad_s[0], imu.gyro_rad_s[1], imu.gyro_rad_s[2]);
             } else {
                 imu.g_body[1] = -1.0f;  // base_link level upright (+Y up -> gravity along -Y)
+                last_sw_state = target_switcher.update(imu, on_rail, static_cast<float>(rl_dt));
+                policy.set_active_target(last_sw_state.active);
             }
+            if (on_rail && !prev_rl_on_rail && had_free_flight) {
+                // Reloaded onto launch rail for next shot: wipe previous flight memory cleanly
+                vision.reset();
+                policy.reset();
+                had_free_flight = false;
+            }
+            if (!on_rail && uart.has_mcu()) {
+                had_free_flight = true;
+            }
+            prev_rl_on_rail = on_rail;
+
             const double tr0 = now_s();
             last_rout = policy.step(vision, imu, on_rail, static_cast<float>(rl_dt), t);
             const double rl_dt_ms = (now_s() - tr0) * 1000.0;
@@ -1177,18 +1266,20 @@ int main(int argc, char** argv) {
             ++rl_steps;
 
             constexpr float kOuterOverloadScale = 6.0f;  // Matches STM32 inner_loop_ctrl.c (clamp(cmd / 6.0, -1.5, 1.5))
-            const float cmd_ax = on_rail ? 0.0f : (last_rout.outer_cmd_norm[0] * kOuterOverloadScale);
-            const float cmd_ay = on_rail ? 0.0f : (last_rout.outer_cmd_norm[1] * kOuterOverloadScale);
+            last_cmd_ax = on_rail ? 0.0f : (last_rout.outer_cmd_norm[0] * kOuterOverloadScale);
+            last_cmd_ay = on_rail ? 0.0f : (last_rout.outer_cmd_norm[1] * kOuterOverloadScale);
             const uint8_t cmd_seq = uart_seq;
             if (uart.is_open()) {
                 rl_vision::uart_v2::RlCmdPayload rl_cmd{};
                 rl_cmd.vis_detected = last_vout.uart_telemetry.detected;
-                rl_cmd.cmd_ax = cmd_ax;
-                rl_cmd.cmd_ay = cmd_ay;
+                rl_cmd.cmd_ax = last_cmd_ax;
+                rl_cmd.cmd_ay = last_cmd_ay;
                 rl_cmd.vis_yaw_deg = last_vout.uart_telemetry.yaw_deg;
                 rl_cmd.vis_pitch_deg = last_vout.uart_telemetry.pitch_deg;
                 rl_cmd.vis_dist_m = last_vout.uart_telemetry.dist_m;
                 uart.send_frame(rl_vision::uart_v2::encode_rl_cmd(uart_seq++, rl_cmd));
+                sent_cmd_this_iter = true;
+                next_tx_t = t + tx_dt;
             }
 
             if (flight_log_enable) {
@@ -1199,7 +1290,7 @@ int main(int argc, char** argv) {
                     "%llu,%lu,%u,%d,%.0f,%.0f,%d,%d,%.2f,%.2f,%.2f,%d,%d,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,"
-                    "%.1f,%.2f,%d,%.3f,%d,%d\n",
+                    "%.1f,%.2f,%d,%.3f,%d,%d,%u,%d,%.3f,%.2f\n",
                     static_cast<unsigned long long>(t_us), count, static_cast<unsigned>(cmd_seq), on_rail ? 1 : 0,
                     last_vis_us, rl_dt_ms * 1000.0,
                     last_vout.detection.detected ? 1 : 0, last_vout.track.locked ? 1 : 0,
@@ -1214,7 +1305,11 @@ int main(int argc, char** argv) {
                     last_rout.inner_act_4dof[2], last_rout.inner_act_4dof[3],
                     last_rout.fin_deg[0], last_rout.fin_deg[1], last_rout.fin_deg[2], last_rout.fin_deg[3],
                     yolo_fps_est, last_vout.yolo_infer_ms, last_vout.yolo_boxes, last_vout.yolo_max_conf,
-                    last_vout.track.yolo_verified ? 1 : 0, last_vout.track.target_switched ? 1 : 0);
+                    last_vout.track.yolo_verified ? 1 : 0, last_vout.track.target_switched ? 1 : 0,
+                    static_cast<unsigned>(last_rout.active_target),
+                    last_sw_state.latched ? 1 : 0,
+                    last_sw_state.drag_win_avg_m_s2,
+                    last_sw_state.v_est_m_s);
                 if (n > 0) {
                     if (vis_csv) {
                         fwrite(row, 1, static_cast<size_t>(n), vis_csv);
@@ -1231,19 +1326,37 @@ int main(int argc, char** argv) {
             }
         }
 
+        // High-rate CMD 0x05 refresh (default 100Hz = 10ms) with latest overload cmd + freshest 80fps vision
+        // Cuts single-packet-drop recovery from 20ms to 10ms & keeps STM32 uart_rx_age_ms <= 10ms!
+        if (!sent_cmd_this_iter && g_rl_on && policy.is_loaded() && uart.is_open() &&
+            uart_rate_hz > 50 && t >= next_tx_t) {
+            while (next_tx_t <= t) next_tx_t += tx_dt;
+            rl_vision::uart_v2::RlCmdPayload rl_cmd{};
+            rl_cmd.vis_detected = last_vout.uart_telemetry.detected;
+            rl_cmd.cmd_ax = last_cmd_ax;
+            rl_cmd.cmd_ay = last_cmd_ay;
+            rl_cmd.vis_yaw_deg = last_vout.uart_telemetry.yaw_deg;
+            rl_cmd.vis_pitch_deg = last_vout.uart_telemetry.pitch_deg;
+            rl_cmd.vis_dist_m = last_vout.uart_telemetry.dist_m;
+            uart.send_frame(rl_vision::uart_v2::encode_rl_cmd(uart_seq++, rl_cmd));
+        }
+
         if (t - report >= 5.0 && count > 1) {
             const unsigned long enc = encoded.load();
             const double dt_w = t - report;
             const double wfps = static_cast<double>(count - last_frame_count) / dt_w;
             const double wpts = (last_win_pts && lastpts > last_win_pts)
                 ? static_cast<double>(count - last_frame_count) * 1e6 / static_cast<double>(lastpts - last_win_pts) : 0.0;
-            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f avi_w=%lu drops=%lu/%lu rec=%d vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f cmd=(%+.2f,%+.2f) uart_tx=%llu rx_mcu=%llu\n",
+            printf("capture_frames=%lu host_fps=%.2f pts_fps=%.2f dups=%lu encoded=%lu enc_fps=%.1f avi_w=%lu drops=%lu/%lu rec=%d vis_ms=%.2f rl_ms=%.2f det=%lu/%lu dx=%+.3f dy=%+.3f tgt=%s(%d,v=%.1f) cmd=(%+.2f,%+.2f) uart_tx=%llu rx_mcu=%llu\n",
                    count, wfps, wpts, dups, enc, (enc - last_encoded) / dt_w,
                    avi_written.load(), venc_busy_drops.load(), avi_ring_drops.load(),
                    session_active ? 1 : 0,
                    det_calls ? (vis_ms_sum / det_calls) : 0.0,
                    rl_steps ? (rl_ms_sum / rl_steps) : 0.0,
                    det_hits, det_calls, last_vout.rl_obs.dx, last_vout.rl_obs.dy,
+                   rl_vision::target_model_name(last_rout.active_target),
+                   last_sw_state.latched ? 1 : 0,
+                   last_sw_state.v_est_m_s,
                    last_rout.outer_cmd_norm[0] * 6.0f, last_rout.outer_cmd_norm[1] * 6.0f,
                    static_cast<unsigned long long>(uart.tx_frames()),
                    static_cast<unsigned long long>(uart.rx_mcu_frames()));

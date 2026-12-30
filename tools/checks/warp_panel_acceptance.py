@@ -1,4 +1,10 @@
 """Warp panel/config/link acceptance. Never constructs PPO or updates weights."""
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parent.parent.parent
+for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui', _REPO_ROOT / 'scripts'):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 import argparse,copy,gc,hashlib,json,os,subprocess,sys,tempfile,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT))

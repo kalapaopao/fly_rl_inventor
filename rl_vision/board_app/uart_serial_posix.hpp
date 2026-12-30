@@ -50,7 +50,7 @@ inline ImuSample mcu_payload_to_imu(const uart_v2::McuStatePayload& mcu) {
 /// and per-frame trigger/impact edge detection so short pulses are never missed across batched reads.
 class UartV2Serial {
 public:
-    static constexpr size_t kPrerollCap = 256;  // ~2.56s @ 100Hz (~18 KB fixed static memory)
+    static constexpr size_t kPrerollCap = 512;  // ~2.56s @ 200Hz (~38 KB fixed static memory)
 
     ~UartV2Serial() { close_port(); }
 
@@ -148,9 +148,11 @@ public:
     }
 
     /// Drain all currently buffered RX bytes and update latest STM32 CMD 0x02 / 0x04 states.
-    int poll_rx(FILE* mcu_csv = nullptr, uint64_t nano_rx_us = 0) {
+    /// Optional `on_mcu` callback fires once for EVERY decoded 200Hz CMD 0x02 frame (zero heap allocs).
+    template <typename OnMcuFn>
+    int poll_rx_cb(FILE* mcu_csv, uint64_t nano_rx_us, OnMcuFn&& on_mcu) {
 #if !defined(__linux__)
-        (void)mcu_csv; (void)nano_rx_us;
+        (void)mcu_csv; (void)nano_rx_us; (void)on_mcu;
         return 0;
 #else
         if (fd_ < 0) return 0;
@@ -174,6 +176,7 @@ public:
                         if ((last_mcu_.flags & 0x08u) != 0) {
                             saw_impact_ = true;
                         }
+                        on_mcu(last_mcu_);
                         StampedMcuFrame item{nano_rx_us, f.seq, last_mcu_};
                         if (mcu_csv) {
                             write_mcu_csv_row(mcu_csv, item);
@@ -192,6 +195,10 @@ public:
         }
         return total_frames;
 #endif
+    }
+
+    int poll_rx(FILE* mcu_csv = nullptr, uint64_t nano_rx_us = 0) {
+        return poll_rx_cb(mcu_csv, nano_rx_us, [](const uart_v2::McuStatePayload&) {});
     }
 
     unsigned consume_trigger_edges() {

@@ -1,4 +1,5 @@
 #include "rl_vision/rl_vision_frontend.hpp"
+#include "rl_vision/rl_policy_runner.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -350,6 +351,123 @@ void test_dual_track_kalman_handoff() {
           "DualTrack F2: velocity cleanly reset to 0 (no velocity spike on handoff!)");
 }
 
+void test_dual_target_switcher_and_runner() {
+    // 1. Standard +-16g ICM-42688-P saturated rail launch -> two-stage free-flight drag switching
+    TargetSwitchConfig cfg{};
+    cfg.mode = TargetSwitchMode::kAuto;
+    cfg.default_target = TargetModel::kBase;
+    cfg.drag_thresh_m_s2 = 4.10f;
+    RlTargetSwitcher sw(cfg);
+
+    // Shot 1: Outpost launch (saturated -156.9 m/s^2 on rail, 1 delayed negative bleed tick, then drag ~3.05 m/s^2)
+    ImuSample imu{};
+    imu.g_body[1] = -1.0f;
+    imu.accel_m_s2[2] = -156.9064f;
+    for (int k = 0; k < 3; ++k) {
+        const auto st = sw.update(imu, true, 0.02f);
+        check(!st.latched && st.rail_saturated, "Outpost on-rail saturated should not latch prematurely");
+    }
+    // 1st post-rail tick still carries delayed negative rail pulse -> must be ignored!
+    imu.accel_m_s2[2] = -35.0f;
+    TargetSwitchState st = sw.update(imu, false, 0.02f);
+    check(!st.latched && st.active == TargetModel::kBase, "Delayed negative rail pulse must be ignored");
+
+    // 1st clean positive drag sample -> instant preliminary switch to OUTPOST (~20-40ms!)
+    imu.accel_m_s2[2] = 3.05f;
+    st = sw.update(imu, false, 0.02f);
+    check(!st.latched && st.active == TargetModel::kOutpost, "1st clean drag sample triggers instant preliminary OUTPOST switch");
+
+    // 3 more clean samples -> permanently latched at 4 samples (~80-100ms)
+    for (int k = 0; k < 3; ++k) {
+        st = sw.update(imu, false, 0.02f);
+    }
+    check(st.latched && st.just_latched && st.active == TargetModel::kOutpost && st.reason == 3,
+          "Outpost saturated launch confirms & latches via two-stage drag detector");
+    check(st.v_est_m_s > 13.0f && st.v_est_m_s < 16.0f, "Outpost drag-estimated speed near 14.35 m/s");
+
+    // Mid-flight gust spike must NOT flip an already latched Outpost target back to Base
+    imu.accel_m_s2[2] = 6.50f;
+    st = sw.update(imu, false, 0.02f);
+    check(st.latched && st.active == TargetModel::kOutpost, "Latched target must never flip mid-flight");
+
+    // Shot 2: Reload onto rail -> unlocks, then Base launch (saturated rail, drag ~5.05 m/s^2)
+    imu.accel_m_s2[2] = -156.9064f;
+    for (int k = 0; k < 2; ++k) {
+        st = sw.update(imu, true, 0.02f);
+        check(!st.latched, "Reloading onto rail unlocks previous shot latch");
+    }
+    imu.accel_m_s2[2] = 5.05f;
+    for (int k = 0; k < 15; ++k) {
+        st = sw.update(imu, false, 0.02f);
+    }
+    check(st.latched && st.active == TargetModel::kBase && st.reason == 3,
+          "Base saturated launch latches BASE via free-flight drag window");
+
+    // Shot 3: Unsaturated high-G IMU (e.g. +-32g / HIL): 14.4 m/s -> immediate rail-exit latch!
+    imu.accel_m_s2[2] = -120.0f; // 6 * 0.02 * 120 = 14.4 m/s (< 150 sat thresh, < 16.5 speed thresh)
+    for (int k = 0; k < 6; ++k) {
+        st = sw.update(imu, true, 0.02f);
+    }
+    imu.accel_m_s2[2] = 3.0f;
+    st = sw.update(imu, false, 0.02f);
+    check(st.latched && st.just_latched && st.active == TargetModel::kOutpost && st.reason == 2,
+          "Unsaturated high-G Outpost launch latches immediately at rail exit");
+    check(nearf(st.v_est_m_s, 14.4f, 0.05f), "Unsaturated rail velocity integral exact");
+
+    // Shot 4: Stationary bench test (az ~ 0, never on rail) must NOT falsely latch Outpost
+    RlTargetSwitcher sw_bench(cfg);
+    imu.accel_m_s2[2] = 0.05f;
+    for (int k = 0; k < 30; ++k) {
+        st = sw_bench.update(imu, false, 0.02f);
+    }
+    check(!st.latched && st.active == TargetModel::kBase, "Bench test stays safely on default target");
+
+    // Shot 5: Unflagged launch fallback (rail switch disconnected, >40 m/s^2 kick then drag ~2.85 m/s^2)
+    RlTargetSwitcher sw_nofg(cfg);
+    imu.accel_m_s2[2] = -156.9f;
+    for (int k = 0; k < 3; ++k) sw_nofg.update(imu, false, 0.02f);
+    imu.accel_m_s2[2] = 2.85f;
+    for (int k = 0; k < 15; ++k) st = sw_nofg.update(imu, false, 0.02f);
+    check(st.latched && st.active == TargetModel::kOutpost && st.reason == 3,
+          "Unflagged launch impulse still arms drag switcher cleanly");
+
+    // Shot 6: Manual override modes
+    TargetSwitchConfig cfg_force = cfg;
+    cfg_force.mode = TargetSwitchMode::kForceOutpost;
+    RlTargetSwitcher sw_fo(cfg_force);
+    st = sw_fo.update(imu, false, 0.02f);
+    check(st.latched && st.active == TargetModel::kOutpost && st.reason == 1, "ForceOutpost mode works");
+
+    // Shot 7: High-rate 200Hz STM32 IMU stream (dt=5ms) with 2s static 33-deg rail idle (-az=5.34 m/s^2)
+    RlTargetSwitcher sw_200(cfg);
+    // Sit idle on 33-deg rail for 2.0s (400 ticks @ 200Hz) -> rail_v_int must stay 0.0 (no static-gravity drift!)
+    imu.accel_m_s2[1] = -8.23f;
+    imu.accel_m_s2[2] = -5.34f;
+    for (int k = 0; k < 400; ++k) {
+        st = sw_200.update(imu, true, 0.005f);
+    }
+    check(!st.latched && nearf(st.rail_v_int_m_s, 0.0f, 1e-4f), "2s static 33-deg rail idle must not drift rail_v_int");
+    // Now real catapult impulse (-16g) for 60ms
+    imu.accel_m_s2[2] = -156.9064f;
+    for (int k = 0; k < 12; ++k) sw_200.update(imu, true, 0.005f);
+    // 1 tick delayed negative bleed (5ms)
+    imu.accel_m_s2[2] = -40.0f;
+    st = sw_200.update(imu, false, 0.005f);
+    check(!st.latched && st.active == TargetModel::kBase, "200Hz delayed rail bleed ignored");
+    // 1st clean Outpost drag sample (10ms) -> instant preliminary switch!
+    imu.accel_m_s2[2] = 3.05f;
+    st = sw_200.update(imu, false, 0.005f);
+    check(!st.latched && st.active == TargetModel::kOutpost, "200Hz 1st clean sample switches immediately at 10ms");
+    // Keep feeding until 45ms -> must latch cleanly at ~45ms (8 more 5ms ticks = 45ms total air_time)
+    bool latched_200 = false;
+    for (int k = 0; k < 8; ++k) {
+        st = sw_200.update(imu, false, 0.005f);
+        if (st.just_latched) latched_200 = true;
+    }
+    check(latched_200 && st.latched && st.active == TargetModel::kOutpost && st.reason == 3,
+          "200Hz IMU stream confirms & latches Outpost cleanly at 45ms");
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +478,7 @@ int main() {
     test_yolo_gate_rejects_huge_bright_green_distractor();
     test_letterbox_and_async_yolo_worker();
     test_dual_track_kalman_handoff();
+    test_dual_target_switcher_and_runner();
 
     if (g_failures == 0) {
         std::printf("PASS all rl_vision C++ tests!\n");

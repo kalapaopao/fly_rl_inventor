@@ -1,4 +1,10 @@
 """Exercise the fin-command link faults, then the fixed-body four-tail test."""
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parent.parent.parent
+for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui', _REPO_ROOT / 'scripts'):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 import json
 import math
 from pathlib import Path

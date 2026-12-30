@@ -9,6 +9,12 @@ collide. Expected results:
   ``TIMEOUT`` and exits 2;
 * ``refused`` - nothing is listening, upper prints ``ERROR`` and exits 1.
 """
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parent.parent.parent
+for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui', _REPO_ROOT / 'scripts'):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 # Standalone tool: preserve project imports after directory organization.
 import sys as _sys

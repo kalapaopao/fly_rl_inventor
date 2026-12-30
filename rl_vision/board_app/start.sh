@@ -59,11 +59,17 @@ CAM_FY=755.4
 CAM_CX=660.3
 CAM_CY=372.2
 RL_ENABLE=true
-RL_MODEL=best_hier_v3.rlp
+RL_MODEL=rm2027_base.rlp
+RL_MODEL_OUTPOST=rm2027_outpost.rlp
+RL_TARGET_MODE=auto
+RL_DEFAULT_TARGET=base
+RL_SPEED_THRESH_M_S=16.5
+RL_DRAG_THRESH_M_S2=4.10
+RL_DRAG_MIN_M_S2=1.20
 UART_ENABLE=true
 UART_DEVICE=/dev/ttyS1
-UART_BAUD=460800
-UART_RATE_HZ=50
+UART_BAUD=921600
+UART_RATE_HZ=100
 FLIGHT_LOG_ENABLE=true
 TRIGGER_MODE=true
 MAX_RECORD_S=30
@@ -120,7 +126,13 @@ load_config_file() {
             cam_cx) CAM_CX=$value;;
             cam_cy) CAM_CY=$value;;
             rl_enable) RL_ENABLE=$value;;
-            rl_model) RL_MODEL=$value;;
+            rl_model|rl_model_base) RL_MODEL=$value;;
+            rl_model_outpost) RL_MODEL_OUTPOST=$value;;
+            rl_target_mode) RL_TARGET_MODE=$value;;
+            rl_default_target) RL_DEFAULT_TARGET=$value;;
+            rl_speed_thresh_m_s) RL_SPEED_THRESH_M_S=$value;;
+            rl_drag_thresh_m_s2) RL_DRAG_THRESH_M_S2=$value;;
+            rl_drag_min_m_s2) RL_DRAG_MIN_M_S2=$value;;
             uart_enable) UART_ENABLE=$value;;
             uart_device) UART_DEVICE=$value;;
             uart_baud) UART_BAUD=$value;;
@@ -158,15 +170,25 @@ validate_float cam_fx "$CAM_FX"
 validate_float cam_fy "$CAM_FY"
 validate_float cam_cx "$CAM_CX"
 validate_float cam_cy "$CAM_CY"
+validate_float rl_speed_thresh_m_s "$RL_SPEED_THRESH_M_S"
+validate_float rl_drag_thresh_m_s2 "$RL_DRAG_THRESH_M_S2"
+validate_float rl_drag_min_m_s2 "$RL_DRAG_MIN_M_S2"
+case "$RL_TARGET_MODE" in auto|base|outpost) ;; *) config_error "rl_target_mode must be auto|base|outpost (got '$RL_TARGET_MODE')";; esac
+case "$RL_DEFAULT_TARGET" in base|outpost) ;; *) config_error "rl_default_target must be base|outpost (got '$RL_DEFAULT_TARGET')";; esac
 
 case "$RL_MODEL" in
     /*) RL_MODEL_PATH="$RL_MODEL";;
     *)  RL_MODEL_PATH="$ROOT/$RL_MODEL";;
 esac
+case "$RL_MODEL_OUTPOST" in
+    '') RL_OUTPOST_MODEL_PATH='';;
+    /*) RL_OUTPOST_MODEL_PATH="$RL_MODEL_OUTPOST";;
+    *)  RL_OUTPOST_MODEL_PATH="$ROOT/$RL_MODEL_OUTPOST";;
+esac
 
 DURATION=${1:-$RUN_SECONDS}
 if [ "$DURATION" = '--check-config' ]; then
-    echo "CONFIG_OK config=$CONFIG exp=$EXPOSURE_MODE:${MANUAL_EXP_US}us q=$JPEG_QUALITY rec_stride=$RECORD_STRIDE display=$DISPLAY_ENABLE osd=$OSD_ENABLE record=$RECORD_ENABLE trigger=$TRIGGER_MODE(max=${MAX_RECORD_S}s,cd=${TRIGGER_COOLDOWN_S}s) detect=$DETECT_ENABLE rl=$RL_ENABLE($RL_MODEL_PATH) uart=$UART_ENABLE($UART_DEVICE@$UART_BAUD)"
+    echo "CONFIG_OK config=$CONFIG exp=$EXPOSURE_MODE:${MANUAL_EXP_US}us q=$JPEG_QUALITY rec_stride=$RECORD_STRIDE display=$DISPLAY_ENABLE osd=$OSD_ENABLE record=$RECORD_ENABLE trigger=$TRIGGER_MODE(max=${MAX_RECORD_S}s,cd=${TRIGGER_COOLDOWN_S}s) detect=$DETECT_ENABLE rl=$RL_ENABLE(mode=$RL_TARGET_MODE,base=$RL_MODEL_PATH,outpost=$RL_OUTPOST_MODEL_PATH,drag_thr=$RL_DRAG_THRESH_M_S2,spd_thr=$RL_SPEED_THRESH_M_S) uart=$UART_ENABLE($UART_DEVICE@$UART_BAUD)"
     exit 0
 fi
 if [ "$DURATION" = '--recording' ] || [ "$DURATION" = '--recoding' ]; then
@@ -216,6 +238,12 @@ export CAM_CX="$CAM_CX"
 export CAM_CY="$CAM_CY"
 export RL_ENABLE="$RL_ENABLE"
 export RL_MODEL_PATH="$RL_MODEL_PATH"
+export RL_OUTPOST_MODEL_PATH="$RL_OUTPOST_MODEL_PATH"
+export RL_TARGET_MODE="$RL_TARGET_MODE"
+export RL_DEFAULT_TARGET="$RL_DEFAULT_TARGET"
+export RL_SPEED_THRESH_M_S="$RL_SPEED_THRESH_M_S"
+export RL_DRAG_THRESH_M_S2="$RL_DRAG_THRESH_M_S2"
+export RL_DRAG_MIN_M_S2="$RL_DRAG_MIN_M_S2"
 export UART_ENABLE="$UART_ENABLE"
 export UART_DEVICE="$UART_DEVICE"
 export UART_BAUD="$UART_BAUD"

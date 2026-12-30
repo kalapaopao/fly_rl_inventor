@@ -90,7 +90,7 @@ def print_sim2real_audit(rows: list[tuple], bad_crc: int) -> None:
     ay_err = np.abs(free[:, col["ay_m_s2"]] - free[:, col["cmd_ay"]])
     roll_dps = np.abs(free[:, col["gz_rad_s"]]) * (180.0 / math.pi)
     fin_abs = np.abs(free[:, col["fin_deg0"] : col["fin_deg3"] + 1])
-    sat_pct = 100.0 * np.mean(np.max(fin_abs, axis=1) >= 24.5)
+    sat_pct = 100.0 * np.mean(np.max(fin_abs, axis=1) >= 58.0)
 
     print("\n================ Sim2Real 实飞核对报告 ================")
     print(f"总有效帧数: {len(rows)} (自由飞行 {len(free)} 帧, 损坏丢弃帧 {bad_crc})")

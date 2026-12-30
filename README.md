@@ -91,23 +91,23 @@ flowchart LR
 
 ```bash
 # WSL / Linux
-cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 ~/.venvs/licheerv-sim/bin/python -B warp_acceptance_panel.py
+cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 ~/.venvs/licheerv-sim/bin/python -B ui/warp_acceptance_panel.py
 ```
 
 ```powershell
 # Windows PowerShell 一键启动
-wsl -e bash -lc "cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 /home/admin123/.venvs/licheerv-sim/bin/python -B warp_acceptance_panel.py"
+wsl -e bash -lc "cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 /home/admin123/.venvs/licheerv-sim/bin/python -B ui/warp_acceptance_panel.py"
 ```
 
 ### 2. 单独启动常用模块
 
 | 用途 | 命令 |
 | :--- | :--- |
-| **60 FPS 单次 3D 交互试飞** | `python -B ship_launch_trial.py --viewer` |
-| **GPU 强化学习训练面板** | `python -B rl_train_panel.py` |
-| **命令行无头 Warp GPU 训练** | `python -B train_rl_gpu.py --backend warp --n-envs 4096 --batch-size 4096 --total-timesteps 100000000` |
-| **通讯链路与延迟监控面板** | `python -B link_monitor_panel.py` |
-| **场景随机化参数编辑器** | `python -B initialization_editor.py` |
+| **60 FPS 单次 3D 交互试飞** | `python -B sim/ship_launch_trial.py --viewer` |
+| **GPU 强化学习训练面板** | `python -B ui/rl_train_panel.py` |
+| **命令行无头 Warp GPU 训练** | `python -B rl/train_rl_gpu.py --backend warp --n-envs 4096 --batch-size 4096 --total-timesteps 100000000` |
+| **通讯链路与延迟监控面板** | `python -B ui/link_monitor_panel.py` |
+| **场景随机化参数编辑器** | `python -B ui/initialization_editor.py` |
 
 ### 3. 3D 交互试飞快捷键
 
@@ -146,27 +146,43 @@ wsl -e bash -lc "cd /mnt/e/study/rl_LicheeRV_nano && DISPLAY=:0 /home/admin123/.
 ## 📁 目录结构
 
 ```text
-rl_LicheeRV_nano/
-├── warp_acceptance_panel.py       # 极简图形工作台入口（4 大核心功能）
-├── rl_train_panel.py              # PPO GPU 训练控制与双页 8 图诊断面板
-├── train_rl_gpu.py                # MuJoCo Warp (GPU) 向量化非对称 PPO 训练器
-├── gpu_dart_env.py                # 4096 并行 Warp GPU / PyTorch 物理与气动环境
-├── warp_collision_model.py        # 14 几何体极简碰撞代理生成器（0 overflow）
-├── ship_launch_trial.py           # 60 FPS 原生 MuJoCo 交互试飞与 RL 3D 回放
-├── warp_simulation_viewer.py      # Warp GPU 运动学镜像预览器
-├── dart_rl_env.py                 # Gymnasium CPU 原生 MuJoCo 参考环境
-├── flight_aerodynamics.py         # 32 面元非线性气动核心引擎
-├── launch_rail.py                 # 0.5 m 倾斜挂钩滑轨弹射模型
-├── link_monitor_panel.py          # 上下位机全链路延迟监控与实时调参面板
-├── initialization_editor.py       # 场景/天气/传感器随机化参数编辑器
-├── vision_mcu_link.py             # LicheeRV ↔ UART v2 ↔ STM32 通信链路仿真
-├── simulation_randomization.json  # 统一环境与域随机化配置文件
-├── front_camera.json              # 0° 水平机头相机标定参数
+fly_rl_inventor/
+├── configs/                       # 全部 11 个仿真/相机/IMU/气动/随机化 JSON 配置
+│   ├── simulation_randomization.json
+│   ├── front_camera.json
+│   ├── flight_aerodynamics.json
+│   └── ...
+├── sim/                           # MuJoCo 物理场景、气动、传感器、链路、Warp GPU 与 3D 试飞
+│   ├── gpu_dart_env.py            # 4096/8192 并行 Warp GPU / PyTorch 物理与气动环境
+│   ├── warp_collision_model.py    # 16 几何体极简碰撞代理生成器
+│   ├── ship_launch_trial.py       # 60 FPS 原生 MuJoCo 交互试飞与 RL 3D 回放
+│   ├── launch_session.py          # 单局试飞会话、滑轨与遥测记录
+│   ├── flight_aerodynamics.py     # 32 面元非线性气动核心引擎
+│   ├── launch_rail.py             # 0.5 m 倾斜挂钩滑轨弹射模型
+│   └── vision_mcu_link.py         # LicheeRV ↔ UART v2 ↔ STM32 通信链路仿真
+├── rl/                            # RL 环境、双专家/分层训练脚本、控制器与评估
+│   ├── train_rm2027_dual_specialist.py
+│   ├── train_outer_loop_gpu.py
+│   ├── train_inner_loop_gpu.py
+│   ├── train_rl_gpu.py
+│   ├── rl_policy_controller.py
+│   ├── outer_loop_env.py / inner_loop_env.py / dart_rl_env.py
+│   └── warp_evaluation.py / eval_rl.py
+├── ui/                            # 图形面板与可视化窗口
+│   ├── rl_train_panel.py          # PPO GPU 训练控制与实时曲线诊断面板
+│   ├── warp_acceptance_panel.py   # 极简图形工作台入口
+│   ├── initialization_editor.py   # 场景/天气/传感器随机化参数编辑器
+│   ├── link_monitor_panel.py      # 上下位机全链路延迟监控面板
+│   └── front_camera_window.py     # 前视相机与检测预览窗口
+├── scripts/                       # 启动脚本、台架测试、验收与数据采集流水线
+│   ├── start_acceptance.sh / start_simulation.sh / check_deps.sh
+│   ├── acceptance.py / imu_bench.py / physics_bench.py / servo_static_bench.py
+│   └── collect_hit_seeds.py / hit_data_collector.py / run_overnight_pipeline.py
+├── rl_vision/                     # LicheeRV Nano 板端 C++ 视觉 + 双模型 .rlp 推理工程
+├── stm32_handover_pack/           # STM32 内环飞控 C 源码与电控交接包
 ├── mod/                           # 运行时 3D 网格与 MJCF 模型（超大 .stp 已忽略）
-├── tools/
-│   ├── checks/                    # 自动化回归与验收测试脚本
-│   └── diagnostics/               # 独立预览与物理诊断脚本
-└── docs/                          # 设计文档与历史记录（含 LEGACY_README_NOTES.md）
+├── tools/                         # 自动化检查、模型处理与数据集辅助工具
+└── docs/                          # 设计文档与交接报告
 ```
 
 ---

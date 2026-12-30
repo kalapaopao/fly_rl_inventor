@@ -1,9 +1,11 @@
 # === Local-only / private notes ===
 push到远端的需求/
 
-# === Training outputs, checkpoints, logs & collected hit seeds ===
+# === Training outputs, checkpoints, logs, datasets & pretrained weights ===
 runs/
 seed/
+datasets/
+yolov8n.pt
 
 # === Python / MuJoCo / Editor caches & backups ===
 __pycache__/

@@ -35,6 +35,10 @@ def main() -> int:
         (root / "build_riscv" / "pty_stm32_sim", "pty_stm32_sim", True),
         (root / "build_riscv" / "test_rl_vision", "test_rl_vision", True),
         (root / "build_riscv" / "rl_policy_comm_verify", "rl_policy_comm_verify", True),
+        (root / "models" / "rm2027_base.rlp", "rm2027_base.rlp", False),
+        (root / "models" / "rm2027_base_parity.bin", "rm2027_base_parity.bin", False),
+        (root / "models" / "rm2027_outpost.rlp", "rm2027_outpost.rlp", False),
+        (root / "models" / "rm2027_outpost_parity.bin", "rm2027_outpost_parity.bin", False),
         (root / "models" / "best_hier_v3.rlp", "best_hier_v3.rlp", False),
         (root / "models" / "best_hier_v3_parity.bin", "best_hier_v3_parity.bin", False),
     ]

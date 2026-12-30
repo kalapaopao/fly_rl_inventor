@@ -13,7 +13,7 @@ using namespace rl_vision;
 
 namespace {
 
-bool verify_parity(const RlPolicyRunner& policy, const std::string& parity_path) {
+bool verify_parity(const RlPolicyRunner& policy, const std::string& parity_path, TargetModel target = TargetModel::kBase) {
     FILE* fp = std::fopen(parity_path.c_str(), "rb");
     if (!fp) {
         std::fprintf(stderr, "[PARITY] Cannot open %s\n", parity_path.c_str());
@@ -46,16 +46,16 @@ bool verify_parity(const RlPolicyRunner& policy, const std::string& parity_path)
             std::fclose(fp);
             return false;
         }
-        const auto yo = policy.forward_outer_raw(xo.data(), o_dim);
-        const auto yi = policy.forward_inner_raw(xi.data(), i_dim);
+        const auto yo = policy.forward_outer_raw(xo.data(), o_dim, target);
+        const auto yi = policy.forward_inner_raw(xi.data(), i_dim, target);
         for (int k = 0; k < 2; ++k) max_err_o = std::max(max_err_o, std::fabs(yo[k] - yo_ref[k]));
         for (int k = 0; k < 4; ++k) max_err_i = std::max(max_err_i, std::fabs(yi[k] - yi_ref[k]));
     }
     std::fclose(fp);
 
     const bool ok = (max_err_o < 1e-5f) && (max_err_i < 1e-5f);
-    std::printf("[%s] PyTorch vs C++17 Parity (%u cases): outer_max_err=%.2e, inner_max_err=%.2e\n",
-                ok ? "PASS" : "FAIL", n_cases, max_err_o, max_err_i);
+    std::printf("[%s] PyTorch vs C++17 Parity [%s] (%u cases): outer_max_err=%.2e, inner_max_err=%.2e\n",
+                ok ? "PASS" : "FAIL", target_model_name(target), n_cases, max_err_o, max_err_i);
     return ok;
 }
 
@@ -139,27 +139,43 @@ void paint_nv21_beacon(std::vector<uint8_t>& y_plane,
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string rlp_path = "rl_vision/models/best_hier_v3.rlp";
-    std::string parity_path = "rl_vision/models/best_hier_v3_parity.bin";
+    std::string rlp_path = "rl_vision/models/rm2027_base.rlp";
+    std::string parity_path = "rl_vision/models/rm2027_base_parity.bin";
+    std::string outpost_rlp_path = "rl_vision/models/rm2027_outpost.rlp";
+    std::string outpost_parity_path = "rl_vision/models/rm2027_outpost_parity.bin";
     if (argc >= 2) rlp_path = argv[1];
     if (argc >= 3) parity_path = argv[2];
+    if (argc >= 4) outpost_rlp_path = argv[3];
+    if (argc >= 5) outpost_parity_path = argv[4];
 
     RlPolicyRunner policy;
     std::string err;
     if (!policy.load(rlp_path, &err)) {
-        std::fprintf(stderr, "[FAIL] Load policy failed: %s\n", err.c_str());
+        std::fprintf(stderr, "[FAIL] Load Base policy failed: %s\n", err.c_str());
         return 1;
     }
 
     const auto& m = policy.meta();
-    std::printf("[INFO] Loaded %s | fv=%u outer=(%u->%u->2, stack=%u) inner=(%u->%u->4, stack=%u) "
+    std::printf("[INFO] Loaded BASE %s | fv=%u outer=(%u->%u->2, stack=%u) inner=(%u->%u->4, stack=%u) "
                 "mixer=v%u limit=%.1fdeg cam_pitch=%.1fdeg\n",
                 rlp_path.c_str(), m.outer_feature_version,
                 m.outer_actor_dim, m.outer_hidden_dim, m.outer_obs_stack,
                 m.inner_actor_dim, m.inner_hidden_dim, m.inner_obs_stack,
                 m.mixer_version, m.servo_limit_deg, m.cam_pitch_nom_deg);
 
-    if (!verify_parity(policy, parity_path)) return 1;
+    if (!verify_parity(policy, parity_path, TargetModel::kBase)) return 1;
+
+    if (!outpost_rlp_path.empty()) {
+        if (FILE* fchk = std::fopen(outpost_rlp_path.c_str(), "rb")) {
+            std::fclose(fchk);
+            if (!policy.load_outpost(outpost_rlp_path, &err)) {
+                std::fprintf(stderr, "[FAIL] Load Outpost policy failed: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("[INFO] Loaded OUTPOST %s (dual-target ready!)\n", outpost_rlp_path.c_str());
+            if (!verify_parity(policy, outpost_parity_path, TargetModel::kOutpost)) return 1;
+        }
+    }
     if (!verify_uart_v2()) return 1;
 
     // Full closed-loop Vision (80Hz NV21) -> RL Policy (50Hz) -> UART v2 Frame loopback
