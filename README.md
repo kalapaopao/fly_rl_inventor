@@ -84,9 +84,25 @@ flowchart LR
 提供 4 个核心入口：**单次 60 FPS 流畅试飞**、**场景随机化参数面板**、**通讯链路面板**、**MuJoCo Warp GPU 训练面板**。
 
 <div align="center">
-  <img src="docs/images/env_randomization_panel.jpg" alt="Warp 环境参数管理与发射扇区随机化面板" width="820" />
+  <img src="docs/show/真实赛场俯视图.png" alt="RM2027 真实赛场俯视图与双目标发射夹角" width="820" />
   <br/>
-  <sub>▲ Warp 环境参数管理面板（支持发射扇区 `24.5~26.5 m / 40°`、风场/温湿度、IMU 噪声、视觉退化与域随机化参数可视化配置）</sub>
+  <sub>▲ RM2027 真实赛场几何布局（前哨站 `15.20 m / 10.5°` · 敌方基地 `24.44 m / 15.8°` 对齐建模）</sub>
+</div>
+
+<br/>
+
+<div align="center">
+  <img src="docs/show/场景调参.png" alt="RM2027 场景随机化与 D 形落点散布区调参面板" width="820" />
+  <br/>
+  <sub>▲ 场景随机化与落点散布区参数面板（支持敌方基地 / 前哨站一键预设、基地随机滑块与双目标俯视联动）</sub>
+</div>
+
+<br/>
+
+<div align="center">
+  <img src="docs/show/训练面板.png" alt="MuJoCo Warp GPU 分层训练与实时诊断面板" width="820" />
+  <br/>
+  <sub>▲ MuJoCo Warp GPU 分层训练面板（实时资源监控、基地/前哨双专家断点管理、实时曲线诊断与一键 3D 回放）</sub>
 </div>
 
 ```bash
