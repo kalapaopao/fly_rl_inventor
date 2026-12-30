@@ -110,8 +110,9 @@ def _train_teacher_for_target(
     teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str,
     total_steps: int = 180_000_000, init_teacher_ckpt: Path | None = None,
     n_envs: int = 8192, obs_stack: int = 10, teacher_hidden: int = 256,
+    teacher_target_plate: float = 99.5, max_teacher_steps_cap: int = 800_000_000,
 ) -> Path:
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps, n_envs={n_envs}, stack={obs_stack}, hid={teacher_hidden})\n{'='*84}", flush=True)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,}..{max_teacher_steps_cap:,} steps, target>={teacher_target_plate:.1f}%, n_envs={n_envs}, stack={obs_stack}, hid={teacher_hidden})\n{'='*84}", flush=True)
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     n_steps = 16
@@ -135,7 +136,9 @@ def _train_teacher_for_target(
         tck = torch.load(str(init_teacher_ckpt), map_location=device, weights_only=False)
         net.policy_net.load_state_dict(tck["policy_net_state_dict"])
         net.action_net.load_state_dict(tck["action_net_state_dict"])
-        if "value_net_state_dict" in tck and hasattr(net, "critic_net"):
+        if "value_net_state_dict" in tck and hasattr(net, "value_net_mlp"):
+            net.value_net_mlp.load_state_dict(tck["value_net_state_dict"])
+        elif "value_net_state_dict" in tck and hasattr(net, "critic_net"):
             net.critic_net.load_state_dict(tck["value_net_state_dict"])
         elif "value_net_state_dict" in tck and hasattr(net, "value_net"):
             net.value_net.load_state_dict(tck["value_net_state_dict"])
@@ -143,10 +146,16 @@ def _train_teacher_for_target(
             net.value_head.load_state_dict(tck["value_head_state_dict"])
         t_rms.mean.copy_(tck["teacher_mean"].to(device))
         t_rms.var.copy_(tck["teacher_var"].to(device))
-        t_rms.count = 1e6
-        net.log_std.data.fill_(math.log(0.18))
-        print(f"  [WARM-START TEACHER] Loaded weights from {init_teacher_ckpt}", flush=True)
-    base_lr = 1.5e-4 if init_teacher_ckpt else (4e-4 if n_envs >= 16384 else 3e-4)
+        t_rms.count = float(tck.get("teacher_count", 1e6))
+        if "ret_var" in tck:
+            ret_rms.var.copy_(tck["ret_var"].to(device))
+            ret_rms.count = float(tck.get("ret_count", 1e4))
+        if "log_std" in tck:
+            net.log_std.data.copy_(tck["log_std"].to(device).clamp(math.log(0.08), math.log(0.16)))
+        else:
+            net.log_std.data.fill_(math.log(0.12))
+        print(f"  [WARM-START TEACHER] Loaded weights+critic+rms from {init_teacher_ckpt}", flush=True)
+    base_lr = 1.6e-4 if init_teacher_ckpt else (4e-4 if n_envs >= 16384 else 3e-4)
     opt = torch.optim.Adam(net.parameters(), lr=base_lr, eps=1e-5)
 
     B, T = n_envs, n_steps
@@ -169,7 +178,7 @@ def _train_teacher_for_target(
     best_plate = 0.0
     streak = 0
     no_improve_evals = 0
-    max_teacher_steps = max(total_steps * 3, 600_000_000)
+    max_teacher_steps = max(total_steps * 3, int(max_teacher_steps_cap))
     last_eval = 0
     last_eval_ev = None
     best_eval_ev = None
@@ -263,7 +272,7 @@ def _train_teacher_for_target(
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
             with torch.no_grad():
-                net.log_std.clamp_(math.log(0.08), math.log(1.0))
+                net.log_std.clamp_(math.log(0.05), math.log(1.0))
 
             now_t = time.perf_counter()
             if ep_rew and (now_t - last_rollout_t >= 2.0):
@@ -298,7 +307,8 @@ def _train_teacher_for_target(
                 with (teacher_dir / "metrics_history.jsonl").open("a", encoding="utf-8") as hf:
                     hf.write(json.dumps(dict(type="eval", step=int(num_steps), **ev), ensure_ascii=False) + "\n")
                 sc = ev["hit_rate_pct"] * 20.0 + ev["mean_reward"]
-                improved_plate = (ev["hit_rate_pct"] >= best_plate + 0.5)
+                min_gain = 0.2 if best_plate >= 92.0 else 0.5
+                improved_plate = (ev["hit_rate_pct"] >= best_plate + min_gain)
                 if sc > best_score:
                     best_score = sc; best_plate = max(best_plate, ev["hit_rate_pct"]); best_eval_ev = ev
                     _save_teacher_ckpt(
@@ -311,17 +321,17 @@ def _train_teacher_for_target(
                     no_improve_evals = 0
                 else:
                     no_improve_evals += 1
-                if ev["hit_rate_pct"] >= 95.5:
+                if ev["hit_rate_pct"] >= teacher_target_plate:
                     streak += 1
                     if streak >= 2:
-                        print(f"  [Teacher-{target_mode}] Early-stop mastered ({ev['hit_rate_pct']:.1f}%)!", flush=True)
+                        print(f"  [Teacher-{target_mode}] Early-stop mastered ({ev['hit_rate_pct']:.1f}% >= {teacher_target_plate:.1f}%)!", flush=True)
                         break
                 else:
                     streak = 0
-                if num_steps >= total_steps and best_plate < 95.5 and no_improve_evals < 4 and total_steps < max_teacher_steps:
+                if num_steps >= total_steps and best_plate < teacher_target_plate and no_improve_evals < 6 and total_steps < max_teacher_steps:
                     total_steps = min(max_teacher_steps, total_steps + 80_000_000)
                     print(
-                        f"  [Teacher-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {total_steps:,} steps!",
+                        f"  [Teacher-{target_mode}] Still climbing (Best={best_plate:.1f}% < {teacher_target_plate:.1f}%, no_improve={no_improve_evals}/6) -> auto-extending to {total_steps:,} steps!",
                         flush=True,
                     )
             if STOP_FLAG_PATH.exists():
@@ -745,6 +755,8 @@ def main():
     p.add_argument("--init-outpost-teacher", type=str, default=None, help="Warm-start Outpost Teacher from existing Teacher checkpoint")
     p.add_argument("--targets", type=str, default="base,outpost", help="Comma-separated targets to run: base,outpost or outpost")
     p.add_argument("--teacher-steps", type=int, default=180_000_000)
+    p.add_argument("--max-teacher-steps", type=int, default=800_000_000)
+    p.add_argument("--teacher-target-plate", type=float, default=99.5, help="Teacher early-stop plate hit rate %% (2-eval streak)")
     p.add_argument("--dagger-rounds", type=int, default=40)
     p.add_argument("--ppo-steps", type=int, default=240_000_000)
     p.add_argument("--max-ppo-steps", type=int, default=800_000_000)
@@ -799,6 +811,8 @@ def main():
                 t_dir, inner_ckpt, scene_bundle, mode,
                 total_steps=args.teacher_steps, init_teacher_ckpt=init_t, n_envs=args.n_envs,
                 obs_stack=args.obs_stack, teacher_hidden=args.teacher_hidden_dim,
+                teacher_target_plate=args.teacher_target_plate,
+                max_teacher_steps_cap=args.max_teacher_steps,
             )
         if STOP_FLAG_PATH.exists():
             break
