@@ -57,7 +57,7 @@ def _configure_target_speed(env: OuterLoopGuidedEnv, target_mode: str):
 
 @torch.no_grad()
 def _eval_teacher_mode(
-    inner_ckpt: Path, net, teacher_rms, scene_bundle: dict, target_mode: str, n_episodes: int = 200
+    inner_ckpt: Path, net, teacher_rms, scene_bundle: dict, target_mode: str, n_episodes: int = 1000
 ) -> dict:
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_episodes, device="cuda",
@@ -235,7 +235,7 @@ def _train_teacher_for_target(
 
             if (num_steps - last_eval) >= eval_interval or num_steps >= total_steps:
                 last_eval = num_steps
-                ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=200)
+                ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=1000)
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
                 print(
                     f"  [Teacher-{target_mode} @ {num_steps:10,d} | {fps:6,.0f} FPS] "
@@ -329,7 +329,7 @@ def _train_student_for_target(
         critic_rms.mean.copy_(rck["critic_mean"].to(device)); critic_rms.var.copy_(rck["critic_var"].to(device)); critic_rms.count = float(rck.get("critic_count", 1e6))
         if "ret_var" in rck:
             ret_rms.var.copy_(rck["ret_var"].to(device)); ret_rms.count = float(rck.get("ret_count", 1e4))
-        ev0 = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+        ev0 = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
         best_d_plate = float(ev0["hit_rate_pct"])
         print(f"  [RESUME-{target_mode} BASELINE] Plate={ev0['hit_rate_pct']:5.1f}% | Bldg={ev0['base_hit_rate_pct']:5.1f}% | CEP={ev0['median_min_dist_m']*100:4.2f}cm", flush=True)
         _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, 0, OUTER_FEATURE_VERSION, actor_hid)
@@ -416,7 +416,7 @@ def _train_student_for_target(
 
                 if rnd % 10 == 0 or rnd == dagger_rounds:
                     net.eval()
-                    ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                    ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=500, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
                     print(f"  [DAgger-{target_mode} R{rnd:02d}/{dagger_rounds}] Plate={ev['hit_rate_pct']:5.1f}% | Bldg={ev['base_hit_rate_pct']:5.1f}% | CEP={ev['median_min_dist_m']*100:4.2f}cm", flush=True)
                     if ev["hit_rate_pct"] > best_d_plate:
                         best_d_plate = ev["hit_rate_pct"]
@@ -435,8 +435,9 @@ def _train_student_for_target(
             net.action_net.load_state_dict(bd["action_net_state_dict"])
 
     # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: LOW-LR PPO + VISION-GATED BC ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
-    net.log_std.data.fill_(math.log(0.12))
+    is_resume = (resume_student_ckpt is not None and resume_student_ckpt.exists())
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: {'PRECISION POLISH PPO' if is_resume else 'LOW-LR PPO + VISION-GATED BC'} ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
+    net.log_std.data.fill_(math.log(0.075 if is_resume else 0.12))
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
@@ -445,7 +446,10 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = 2.2e-4 if n_envs >= 16384 else 1.8e-4
+    ppo_lr_init = (7.0e-5 if is_resume else (2.2e-4 if n_envs >= 16384 else 1.8e-4))
+    ent_coef_c = 0.0002 if is_resume else 0.0008
+    std_min_c = math.log(0.04 if is_resume else 0.06)
+    std_max_c = math.log(0.12 if is_resume else 0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
     ppo_mb = min(8192, max(4096, n_envs // 4))
@@ -469,7 +473,7 @@ def _train_student_for_target(
     no_improve_evals = 0
     lr_leg_start = 0
     lr_leg_peak = ppo_lr_init
-    lr_floor = 4.5e-5
+    lr_floor = 2.0e-5 if is_resume else 4.5e-5
     t0 = time.perf_counter()
 
     try:
@@ -544,17 +548,17 @@ def _train_student_for_target(
                         if bc_now > 0.0:
                             ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
                             bcl = (F.smooth_l1_loss(ma, f_ta[idx], reduction="none", beta=0.05).mean(dim=-1) * f_sn[idx]).sum() / f_sn[idx].sum().clamp(min=1.0)
-                            loss = pl + 0.5 * vl - 0.0008 * ent.mean() + bc_now * bcl
+                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean() + bc_now * bcl
                         else:
-                            loss = pl + 0.5 * vl - 0.0008 * ent.mean()
+                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean()
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
             with torch.no_grad():
-                net.log_std.clamp_(math.log(0.06), math.log(0.25))
+                net.log_std.clamp_(std_min_c, std_max_c)
 
             if (num_steps - last_eval) >= ppo_eval_interval or num_steps >= ppo_steps:
                 last_eval = num_steps
-                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=200, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
                 print(
                     f"  [PPO-{target_mode} @ {num_steps:10,d} | {fps:6,.0f} FPS] "
