@@ -63,12 +63,13 @@ def _configure_target_speed(env: OuterLoopGuidedEnv, target_mode: str):
 
 @torch.no_grad()
 def _eval_teacher_mode(
-    inner_ckpt: Path, net, teacher_rms, scene_bundle: dict, target_mode: str, n_episodes: int = 1000
+    inner_ckpt: Path, net, teacher_rms, scene_bundle: dict, target_mode: str,
+    n_episodes: int = 1000, obs_stack: int = 10,
 ) -> dict:
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_episodes, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
-        seed=88888, scene_bundle=scene_bundle, outer_obs_stack=10,
+        seed=88888, scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
@@ -80,10 +81,9 @@ def _eval_teacher_mode(
     for _ in range(180):
         ot = teacher_rms.normalize(_build_teacher_obs(env, obs["critic"]))
         act = torch.clamp(net.action_net(net.policy_net(ot)), -1.0, 1.0)
-        if target_mode == "base":
-            # Prevent blind-phase lateral cheating so Base Teacher matches pure-vision Student observability
-            seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
-            act = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
+        # Prevent blind-phase lateral cheating for BOTH Base & Outpost so Teachers match pure-vision Student observability
+        seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
+        act = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
         obs, _, dones, info = env.step(act)
         if dones.any():
             d_ids = torch.nonzero(dones, as_tuple=False).squeeze(-1).cpu().numpy()
@@ -109,26 +109,26 @@ def _eval_teacher_mode(
 def _train_teacher_for_target(
     teacher_dir: Path, inner_ckpt: Path, scene_bundle: dict, target_mode: str,
     total_steps: int = 180_000_000, init_teacher_ckpt: Path | None = None,
-    n_envs: int = 8192,
+    n_envs: int = 8192, obs_stack: int = 10, teacher_hidden: int = 256,
 ) -> Path:
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,} steps, n_envs={n_envs}, stack={obs_stack}, hid={teacher_hidden})\n{'='*84}", flush=True)
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     n_steps = 16
     batch_size = min(8192, max(4096, n_envs // 4))
     ppo_epochs = 6 if n_envs >= 16384 else 5
-    eval_interval = 15_000_000 if n_envs >= 32768 else 10_000_000
+    eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
 
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
         seed=101 if target_mode == "base" else 201,
-        scene_bundle=scene_bundle, outer_obs_stack=10,
+        scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
     t_dim = env.critic_dim + EXTRA_PRIV_DIM
-    net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=256).to(device)
+    net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=teacher_hidden).to(device)
     t_rms = TorchRunningMeanStd((t_dim,), device=device)
     ret_rms = TorchRunningMeanStd((), device=device)
     if init_teacher_ckpt is not None and init_teacher_ckpt.exists():
@@ -210,12 +210,10 @@ def _train_teacher_for_target(
                     ot = t_rms.normalize(t_obs)
                     act, logp, _, val = net.get_action_and_value(ot, ot)
                     buf_obs[t] = ot; buf_act[t] = act; buf_logp[t] = logp; buf_val[t] = val
-                    act_exec = act
-                    if target_mode == "base":
-                        # Zero lateral command before green LED is seen so Base Teacher cannot cheat with privileged
-                        # blind-phase yaw/wind knowledge, making its trajectories 100% imitable by the pure-vision Student!
-                        seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
-                        act_exec = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
+                    # Zero lateral command before green LED is seen so BOTH Base & Outpost Teachers cannot cheat with privileged
+                    # blind-phase yaw/wind knowledge, making their trajectories 100% imitable by the pure-vision Student!
+                    seen_f = (env.vis_seen_ever > 0.5).unsqueeze(-1)
+                    act_exec = torch.where(seen_f, act, torch.stack((torch.zeros_like(act[:, 0]), act[:, 1]), dim=-1))
                     obs, rew, dones, info = env.step(act_exec)
                     if "trunc_ids" in info and "trunc_critic_obs" in info:
                         t_ids = info["trunc_ids"]
@@ -289,7 +287,7 @@ def _train_teacher_for_target(
 
             if (num_steps - last_eval) >= eval_interval or num_steps >= total_steps:
                 last_eval = num_steps
-                ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=1000)
+                ev = _eval_teacher_mode(inner_ckpt, net, t_rms, scene_bundle, target_mode, n_episodes=1000, obs_stack=obs_stack)
                 last_eval_ev = ev
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
                 print(
@@ -305,7 +303,8 @@ def _train_teacher_for_target(
                     best_score = sc; best_plate = max(best_plate, ev["hit_rate_pct"]); best_eval_ev = ev
                     _save_teacher_ckpt(
                         teacher_dir, "best", inner_ckpt, net, t_rms, ret_rms,
-                        10, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
+                        obs_stack, t_dim, env.actor_dim, env.critic_dim, OUTER_FEATURE_VERSION, num_steps, ev,
+                        outer_hidden_dim=teacher_hidden,
                     )
                 _push_teacher_status(running=True)
                 if improved_plate:
@@ -337,7 +336,7 @@ def _train_teacher_for_target(
 
 def _train_student_for_target(
     run_dir: Path,
-    base_student_ckpt: Path,
+    base_student_ckpt: Path | None,
     teacher_ckpt_path: Path,
     inner_ckpt: Path,
     scene_bundle: dict,
@@ -348,14 +347,24 @@ def _train_student_for_target(
     resume_student_ckpt: Path | None = None,
     patience_evals: int = 0,
     bc_anneal_frac: float = 0.30,
+    obs_stack: int = 10,
+    outer_hidden: int = 256,
+    max_ppo_steps_cap: int = 800_000_000,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     t_net, t_mean, t_std = _load_teacher_for_inference(teacher_ckpt_path, device)
 
-    s_ck = torch.load(str(base_student_ckpt), map_location=device)
-    actor_dim = int(s_ck["actor_dim"]); critic_dim = int(s_ck["critic_dim"])
-    actor_hid = int(s_ck.get("outer_hidden_dim", 256))
+    extra_dim = 11 if OUTER_FEATURE_VERSION >= 3 else 8
+    actor_dim = int(obs_stack) * 22 + extra_dim
+    critic_dim = actor_dim + 12
+    actor_hid = int(outer_hidden)
+    if resume_student_ckpt is not None and resume_student_ckpt.exists():
+        r_meta = torch.load(str(resume_student_ckpt), map_location="cpu", weights_only=False)
+        obs_stack = int(r_meta.get("obs_stack", obs_stack))
+        actor_dim = int(r_meta["actor_dim"])
+        critic_dim = int(r_meta["critic_dim"])
+        actor_hid = int(r_meta.get("outer_hidden_dim", actor_hid))
 
     # Train BOTH Base and Outpost 100% from scratch (zero legacy 25.5m/0-deg bias!)
     net = GpuAsymmetricActorCritic(actor_dim=actor_dim, critic_dim=critic_dim, action_dim=2, actor_hidden=actor_hid).to(device)
@@ -371,7 +380,7 @@ def _train_student_for_target(
         inner_ckpt=str(inner_ckpt), use_rail=True, use_curriculum=False, curriculum_level=1.0,
         action_space="hierarchical_2d_overload", outer_feature_version=OUTER_FEATURE_VERSION,
         outer_hidden_dim=actor_hid, fin_neutral_mode="flow_aligned", mixer_version=2,
-        target_mode=target_mode, obs_stack=10, num_timesteps=0,
+        target_mode=target_mode, obs_stack=int(obs_stack), num_timesteps=0,
         best_eval_reward=-1e9, best_eval_step=-1, best_eval_curriculum=1.0,
     )
 
@@ -388,17 +397,17 @@ def _train_student_for_target(
         critic_rms.mean.copy_(rck["critic_mean"].to(device)); critic_rms.var.copy_(rck["critic_var"].to(device)); critic_rms.count = float(rck.get("critic_count", 1e6))
         if "ret_var" in rck:
             ret_rms.var.copy_(rck["ret_var"].to(device)); ret_rms.count = float(rck.get("ret_count", 1e4))
-        ev0 = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+        ev0 = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=obs_stack, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
         best_d_plate = float(ev0["hit_rate_pct"])
         state["last_eval"] = ev0
         state["best_eval_metrics"] = ev0
         state["best_eval_reward"] = float(ev0["mean_reward"])
         state["best_eval_step"] = 0
         print(f"  [RESUME-{target_mode} BASELINE] Plate={ev0['hit_rate_pct']:5.1f}% | Bldg={ev0['base_hit_rate_pct']:5.1f}% | CEP={ev0['median_min_dist_m']*100:4.2f}cm", flush=True)
-        _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, 0, OUTER_FEATURE_VERSION, actor_hid)
+        _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, 0, OUTER_FEATURE_VERSION, actor_hid)
     else:
         # --- Phase B: Vision-Gated Masked DAgger (ONLY supervise post-vision!) ---
-        print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE B: VISION-GATED MASKED DAGGER ({dagger_rounds} rounds)\n{'='*84}", flush=True)
+        print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE B: VISION-GATED MASKED DAGGER ({dagger_rounds} rounds, stack={obs_stack}, hid={actor_hid})\n{'='*84}", flush=True)
         aux_head = nn.Linear(actor_hid, 18).to(device)
         d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
         d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
@@ -410,7 +419,7 @@ def _train_student_for_target(
             inner_ckpt_path=inner_ckpt, num_envs=dagger_envs, device="cuda",
             curriculum_level=1.0, use_rail=True, domain_randomization=True,
             seed=301 if target_mode == "base" else 401,
-            scene_bundle=scene_bundle, outer_obs_stack=10,
+            scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
             feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
         )
         _configure_target_speed(env_d, target_mode)
@@ -479,11 +488,11 @@ def _train_student_for_target(
 
                 if rnd % 10 == 0 or rnd == dagger_rounds:
                     net.eval()
-                    ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=500, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                    ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=500, outer_obs_stack=obs_stack, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
                     print(f"  [DAgger-{target_mode} R{rnd:02d}/{dagger_rounds}] Plate={ev['hit_rate_pct']:5.1f}% | Bldg={ev['base_hit_rate_pct']:5.1f}% | CEP={ev['median_min_dist_m']*100:4.2f}cm", flush=True)
                     if ev["hit_rate_pct"] > best_d_plate:
                         best_d_plate = ev["hit_rate_pct"]
-                        _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, rnd, OUTER_FEATURE_VERSION, actor_hid)
+                        _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, rnd, OUTER_FEATURE_VERSION, actor_hid)
                 if STOP_FLAG_PATH.exists():
                     break
         finally:
@@ -493,7 +502,7 @@ def _train_student_for_target(
         # Reload best DAgger weights before Phase C PPO
         best_p = run_dir / "best_outer_loop.pt"
         if best_p.exists():
-            bd = torch.load(str(best_p), map_location=device)
+            bd = torch.load(str(best_p), map_location=device, weights_only=False)
             net.policy_net.load_state_dict(bd["policy_net_state_dict"])
             net.action_net.load_state_dict(bd["action_net_state_dict"])
 
@@ -505,19 +514,19 @@ def _train_student_for_target(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
         seed=501 if target_mode == "base" else 601,
-        scene_bundle=scene_bundle, outer_obs_stack=10,
+        scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
     ppo_lr_init = (7.0e-5 if is_resume else (2.2e-4 if n_envs >= 16384 else 1.8e-4))
     ent_coef_c = 0.0002 if is_resume else 0.0008
-    std_min_c = math.log(0.04 if is_resume else 0.06)
+    std_min_c = math.log(0.04 if is_resume else 0.05)
     std_max_c = math.log(0.12 if is_resume else 0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
     ppo_mb = min(8192, max(4096, n_envs // 4))
     ppo_c_epochs = 6 if n_envs >= 16384 else 5
-    ppo_eval_interval = 15_000_000 if n_envs >= 32768 else 10_000_000
+    ppo_eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
     buf_oc = torch.zeros((T, B, critic_dim), device=device)
     buf_ta = torch.zeros((T, B, 2), device=device)
@@ -670,7 +679,7 @@ def _train_student_for_target(
 
             if (num_steps - last_eval) >= ppo_eval_interval or num_steps >= ppo_steps:
                 last_eval = num_steps
-                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+                ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=obs_stack, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
                 fps = num_steps / max(1e-3, time.perf_counter() - t0)
                 print(
                     f"  [PPO-{target_mode} @ {num_steps:10,d} | {fps:6,.0f} FPS] "
@@ -680,12 +689,12 @@ def _train_student_for_target(
                 state["last_eval"] = ev
                 with (run_dir / "metrics_history.jsonl").open("a", encoding="utf-8") as hf:
                     hf.write(json.dumps(dict(type="eval", step=int(num_steps), **ev), ensure_ascii=False) + "\n")
-                _save_outer_checkpoint(run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
+                _save_outer_checkpoint(run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
                 if ev["hit_rate_pct"] > best_plate or (abs(ev["hit_rate_pct"] - best_plate) < 0.1 and ev["mean_reward"] > best_rew):
                     improved_plate = (ev["hit_rate_pct"] >= best_plate + 0.5)
                     best_plate = ev["hit_rate_pct"]; best_rew = ev["mean_reward"]
                     state["best_eval_reward"] = best_rew; state["best_eval_metrics"] = ev; state["best_eval_step"] = num_steps
-                    _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, 10, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
+                    _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
                     if improved_plate:
                         no_improve_evals = 0
                     else:
@@ -695,7 +704,7 @@ def _train_student_for_target(
                 if patience_evals > 0 and num_steps >= 100_000_000 and no_improve_evals >= patience_evals:
                     print(f"  [PPO-{target_mode}] Plateau early-stop after {no_improve_evals} evals without >=0.5% Plate gain (Best={best_plate:.1f}%).", flush=True)
                     break
-                max_ppo_steps = max(ppo_steps * 2, 600_000_000)
+                max_ppo_steps = max(ppo_steps * 2, int(max_ppo_steps_cap))
                 if num_steps >= ppo_steps and best_plate < 95.0 and no_improve_evals < 5 and ppo_steps < max_ppo_steps:
                     lr_leg_start = num_steps
                     lr_leg_peak = max(9.0e-5, lr_floor * 2.0)
@@ -713,11 +722,11 @@ def _train_student_for_target(
         torch.cuda.empty_cache()
 
     # --- Phase D: 1,000-Episode Full-DR Final Verification ---
-    best_ck = torch.load(str(run_dir / "best_outer_loop.pt"), map_location=device)
+    best_ck = torch.load(str(run_dir / "best_outer_loop.pt"), map_location=device, weights_only=False)
     net.policy_net.load_state_dict(best_ck["policy_net_state_dict"])
     net.action_net.load_state_dict(best_ck["action_net_state_dict"])
     net.eval()
-    final_ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=10, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
+    final_ev = evaluate_outer(inner_ckpt, net, actor_rms, scene_bundle, 1.0, n_episodes=1000, outer_obs_stack=obs_stack, feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode)
     print(
         f"\n  [FINAL 1,000-EP VERIFICATION | {target_mode.upper()}] "
         f"Plate={final_ev['hit_rate_pct']:.2f}% | Bldg+Plate={final_ev['base_hit_rate_pct']:.2f}% | "
@@ -738,7 +747,11 @@ def main():
     p.add_argument("--teacher-steps", type=int, default=180_000_000)
     p.add_argument("--dagger-rounds", type=int, default=40)
     p.add_argument("--ppo-steps", type=int, default=240_000_000)
+    p.add_argument("--max-ppo-steps", type=int, default=800_000_000)
     p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (16384 recommended on L40/4090/A100)")
+    p.add_argument("--obs-stack", type=int, default=10, help="Outer-loop history frames (10=0.20s, 16=0.32s wind/DR memory)")
+    p.add_argument("--outer-hidden-dim", type=int, default=256, help="Student outer MLP hidden width (256 or 384; RLP1 auto-adapts)")
+    p.add_argument("--teacher-hidden-dim", type=int, default=256, help="Teacher MLP hidden width (256 or 384)")
     p.add_argument("--resume-student", type=str, default=None, help="Resume Student directly into Phase C PPO from saved best_outer_loop.pt")
     p.add_argument("--patience-evals", type=int, default=0, help="Plateau early-stop patience in evals (0=disabled)")
     p.add_argument("--bc-anneal-frac", type=float, default=0.30, help="Fraction of Phase C over which Teacher BC anneals to 0.0 (0.0=pure Asymmetric PPO)")
@@ -751,8 +764,13 @@ def main():
         try: STOP_FLAG_PATH.unlink()
         except OSError: pass
 
-    base_s = Path(args.base_student).resolve()
-    inner_ckpt = Path(args.inner_ckpt).resolve() if args.inner_ckpt else Path(torch.load(str(base_s), map_location="cpu")["inner_ckpt"]).resolve()
+    base_s = Path(args.base_student).resolve() if args.base_student and Path(args.base_student).exists() else None
+    if args.inner_ckpt:
+        inner_ckpt = Path(args.inner_ckpt).resolve()
+    elif base_s is not None:
+        inner_ckpt = Path(torch.load(str(base_s), map_location="cpu", weights_only=False)["inner_ckpt"]).resolve()
+    else:
+        raise FileNotFoundError("Please specify --inner-ckpt or a valid --base-student checkpoint")
     print(f"[INNER-LOOP CEREBELLUM] Using: {inner_ckpt}", flush=True)
     scene_bundle = build_fast_scene_bundle(use_rail=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -780,6 +798,7 @@ def main():
             t_ckpt = _train_teacher_for_target(
                 t_dir, inner_ckpt, scene_bundle, mode,
                 total_steps=args.teacher_steps, init_teacher_ckpt=init_t, n_envs=args.n_envs,
+                obs_stack=args.obs_stack, teacher_hidden=args.teacher_hidden_dim,
             )
         if STOP_FLAG_PATH.exists():
             break
@@ -789,6 +808,8 @@ def main():
             dagger_rounds=args.dagger_rounds, ppo_steps=args.ppo_steps, n_envs=args.n_envs,
             resume_student_ckpt=resume_s, patience_evals=args.patience_evals,
             bc_anneal_frac=args.bc_anneal_frac,
+            obs_stack=args.obs_stack, outer_hidden=args.outer_hidden_dim,
+            max_ppo_steps_cap=args.max_ppo_steps,
         )
         if STOP_FLAG_PATH.exists():
             break

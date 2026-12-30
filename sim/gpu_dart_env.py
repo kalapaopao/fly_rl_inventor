@@ -2463,9 +2463,13 @@ class GpuDartVecEnv:
         spd = vel_end.norm(dim=-1)
         rel_tgt = self.target_world_b - nose_end
         v_hat = vel_end / spd.clamp(min=1e-6).unsqueeze(-1)
-        # Modest gravity-drop lead for descent aiming (~15-20 cm lift without inducing drag/stall)
+        # Modest gravity-drop lead for descent aiming (~15-20 cm lift for Base; compact <=8 cm for steep short-range Outpost
+        # to eliminate the +4.95 cm systematic high-overshoot bias measured on 1,000-ep Outpost evaluation).
         t_go = (dist_end / spd.clamp(min=4.0)).clamp(0.0, 0.35)
-        z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 4.5 * t_go * t_go).clamp(0.0, 0.28), torch.zeros_like(t_go))
+        if self.target_mode == "outpost":
+            z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 2.0 * t_go * t_go).clamp(0.0, 0.08), torch.zeros_like(t_go))
+        else:
+            z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 4.5 * t_go * t_go).clamp(0.0, 0.28), torch.zeros_like(t_go))
         rel_aim = rel_tgt.clone()
         rel_aim[:, 2] = rel_aim[:, 2] + z_lead
         proj = (rel_aim * v_hat).sum(dim=-1).clamp(min=0.0)
@@ -2541,12 +2545,13 @@ class GpuDartVecEnv:
                       | (closest_nose_z >= (plate_z - 0.25)))
         base_rew = torch.where(red_impact, base_upper, base_lower)
         r_term = torch.where(term_code == 2, base_rew, r_term)
-        # Smooth the over-plate cliff: if the nose skimmed right over the top plate
-        # (min_dist < 0.22m and closest_nose_z >= plate_z - 0.02m) before landing behind target,
-        # award symmetric upper near-miss credit instead of a harsh -40 ground penalty
-        # so the policy aims dead-center at the plate instead of systematically aiming low!
-        over_plate_skim = (term_code >= 3) & (d_m < 0.22) & (closest_nose_z >= (plate_z - 0.02))
-        ground_rew = torch.where(over_plate_skim, base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
+        # Smooth the over-plate cliff without incentivizing high-overshoot skimming on short-range Outpost.
+        if self.target_mode == "outpost":
+            over_plate_skim = (term_code >= 3) & (d_m < 0.14) & (closest_nose_z >= (plate_z - 0.02))
+            ground_rew = torch.where(over_plate_skim, 0.35 * base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
+        else:
+            over_plate_skim = (term_code >= 3) & (d_m < 0.22) & (closest_nose_z >= (plate_z - 0.02))
+            ground_rew = torch.where(over_plate_skim, base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
         r_term = torch.where(term_code >= 3, ground_rew, r_term)
 
         shaping = r_prog + r_align + r_vis + r_stab + r_smooth

@@ -560,8 +560,8 @@ class RlPolicyFlightLoop:
                         self._vis_seen_ever,
                     ], dtype=np.float64)
                     raw_outer = np.concatenate([raw_outer, extra], axis=0)
-                if fv >= 3 and getattr(self, "_mask_t_air", False) and raw_outer.shape[0] >= 221:
-                    raw_outer[220] = 0.0
+                if fv >= 3 and getattr(self, "_mask_t_air", False) and raw_outer.shape[0] > self.obs_stack * self.obs_frame_dim:
+                    raw_outer[self.obs_stack * self.obs_frame_dim] = 0.0
                 norm_outer = np.clip((raw_outer - self._outer_mean) / self._outer_std, -10.0, 10.0)
                 with torch.no_grad():
                     o_t = torch.from_numpy(norm_outer.astype(np.float32)).unsqueeze(0)

@@ -171,6 +171,7 @@ def _save_teacher_ckpt(
     feature_version: int,
     num_timesteps: int,
     metrics: dict,
+    outer_hidden_dim: int = 256,
 ):
     ckpt = dict(
         is_privileged_teacher=True,
@@ -190,7 +191,7 @@ def _save_teacher_ckpt(
         actor_dim=int(actor_dim),
         critic_dim=int(critic_dim),
         outer_feature_version=int(feature_version),
-        outer_hidden_dim=256,
+        outer_hidden_dim=int(outer_hidden_dim),
         fin_neutral_mode="flow_aligned",
         mixer_version=2,
         curriculum=1.0,
@@ -412,9 +413,10 @@ def run_phase_a_teacher(
 
 
 def _load_teacher_for_inference(teacher_ckpt_path: Path, device: torch.device):
-    t_ckpt = torch.load(str(teacher_ckpt_path), map_location=device)
+    t_ckpt = torch.load(str(teacher_ckpt_path), map_location=device, weights_only=False)
     t_dim = int(t_ckpt["teacher_dim"])
-    t_net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=256).to(device)
+    t_hid = int(t_ckpt.get("outer_hidden_dim", 256))
+    t_net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=t_hid).to(device)
     t_net.policy_net.load_state_dict(t_ckpt["policy_net_state_dict"])
     t_net.action_net.load_state_dict(t_ckpt["action_net_state_dict"])
     t_net.eval()
