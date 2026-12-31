@@ -368,8 +368,417 @@ def _sensors_1ms_kernel(
             entered_red_zone[b] = wp.uint8(1)
 
 
+@wp.kernel
+def _phys_pre_mjw_1ms_kernel(
+    alive: wp.array(dtype=wp.uint8),
+    rail_on: wp.array(dtype=wp.uint8),
+    use_rail: int,
+    dt: float,
+    gravity: wp.vec3,
+    sim_time: wp.array(dtype=float),
+    warp_clock: wp.array(dtype=float),
+    x_com: wp.array(dtype=wp.vec3),
+    q_bw: wp.array(dtype=wp.vec4),
+    v_com: wp.array(dtype=wp.vec3),
+    omega_b: wp.array(dtype=wp.vec3),
+    fin_q_rad: wp.array2d(dtype=float),
+    c_tot: wp.array(dtype=wp.vec3),
+    wq: wp.array2d(dtype=float),
+    wv: wp.array2d(dtype=float),
+    wctrl: wp.array2d(dtype=float),
+    prev_v_origin: wp.array(dtype=wp.vec3),
+    fin_ctrl_rad: wp.array2d(dtype=float),
+    # Rail state & params
+    rail_s: wp.array(dtype=float),
+    rail_v: wp.array(dtype=float),
+    rail_L: wp.array(dtype=float),
+    rail_start_pos: wp.array(dtype=wp.vec3),
+    rail_dir: wp.array(dtype=wp.vec3),
+    rail_quat: wp.array(dtype=wp.vec4),
+    rail_m_tot: wp.array(dtype=float),
+    rail_f_peak: wp.array(dtype=float),
+    rail_f_resist: wp.array(dtype=float),
+    rail_hook_gain: wp.array(dtype=float),
+    tip_off_rad_s: wp.array(dtype=wp.vec3),
+    # Wind params
+    wind_mean: wp.array(dtype=wp.vec3),
+    gust_amp: wp.array(dtype=wp.vec3),
+    gust_freq: wp.array(dtype=wp.vec3),
+    gust_phase: wp.array(dtype=wp.vec3),
+    pulse_vec: wp.array(dtype=wp.vec3),
+    pulse_start: wp.array(dtype=float),
+    pulse_dur: wp.array(dtype=float),
+    # Snapshots & outputs
+    wq_old: wp.array2d(dtype=float),
+    wv_old: wp.array2d(dtype=float),
+    x_old: wp.array(dtype=wp.vec3),
+    v_old: wp.array(dtype=wp.vec3),
+    q_old: wp.array(dtype=wp.vec4),
+    w_old: wp.array(dtype=wp.vec3),
+    f_old: wp.array2d(dtype=float),
+    pv_old: wp.array(dtype=wp.vec3),
+    out_on_r: wp.array(dtype=wp.uint8),
+    out_xc_r: wp.array(dtype=wp.vec3),
+    out_vc_r: wp.array(dtype=wp.vec3),
+    out_w_r: wp.array(dtype=wp.vec3),
+    out_a_rail_b: wp.array(dtype=wp.vec3),
+    out_x_base: wp.array(dtype=wp.vec3),
+    out_R_bw: wp.array(dtype=wp.mat33),
+    out_omega_w: wp.array(dtype=wp.vec3),
+    out_wind_w: wp.array(dtype=wp.vec3),
+):
+    b = wp.tid()
+    is_alive = alive[b] != wp.uint8(0)
+
+    # 1. Snapshot pre-substep state for branchless freeze of terminated worlds
+    for k in range(11):
+        wq_old[b, k] = wq[b, k]
+    for k in range(10):
+        wv_old[b, k] = wv[b, k]
+    xc = x_com[b]
+    vc = v_com[b]
+    qb = q_bw[b]
+    wb = omega_b[b]
+    x_old[b] = xc
+    v_old[b] = vc
+    q_old[b] = qb
+    w_old[b] = wb
+    for k in range(4):
+        f_old[b, k] = fin_q_rad[b, k]
+        wctrl[b, k] = fin_ctrl_rad[b, k]
+    pv_old[b] = prev_v_origin[b]
+
+    if is_alive:
+        warp_clock[b] = warp_clock[b] + dt
+
+    # 2. Rail kinematics (exact match to _advance_rail_kinematics + Warp proper accel)
+    on_r = is_alive and (rail_on[b] != wp.uint8(0))
+    out_on_r[b] = wp.uint8(1) if on_r else wp.uint8(0)
+    R_bw = _quat_to_mat33(qb)
+    ct = c_tot[b]
+    omega_w = R_bw * wb
+    offset_old = R_bw * ct
+
+    if on_r:
+        rL = rail_L[b]
+        rs = rail_s[b]
+        rv = rail_v[b]
+        frac = wp.max(0.0, 1.0 - rs / wp.max(rL, 1.0e-6))
+        f_band = rail_f_peak[b] * frac
+        f_drag = 0.5 * 1.2 * 0.0022 * (rv * rv)
+        a_rail = (f_band - rail_f_resist[b] - f_drag) / rail_m_tot[b]
+        v_next = wp.max(0.0, rv + a_rail * dt)
+        s_next = rs + 0.5 * (rv + v_next) * dt
+        released = s_next >= rL
+        s_clamped = wp.min(s_next, rL)
+        rail_s[b] = s_clamped
+        rail_v[b] = v_next
+        if released:
+            rail_on[b] = wp.uint8(0)
+
+        rq = rail_quat[b]
+        R_r = _quat_to_mat33(rq)
+        rd = rail_dir[b]
+        bp_r = rail_start_pos[b] + s_clamped * rd
+        out_xc_r[b] = bp_r + R_r * ct
+        w_r = wp.vec3(0.0, 0.0, 0.0)
+        vc_r = v_next * rd
+        if released:
+            hook_kick_rad = -rail_hook_gain[b] * (v_next / 16.0) * 18.0 * (3.141592653589793 / 180.0)
+            to = tip_off_rad_s[b]
+            w_r = wp.vec3(to[0] + hook_kick_rad, to[1], to[2])
+            vc_r = vc_r + R_r * wp.cross(w_r, ct)
+        out_w_r[b] = w_r
+        out_vc_r[b] = vc_r
+        if use_rail != 0:
+            old_origin_v = vc - wp.cross(omega_w, offset_old)
+            new_origin_v = v_next * rd
+            proper_w = (new_origin_v - old_origin_v) / dt - gravity
+            out_a_rail_b[b] = wp.transpose(R_r) * proper_w
+        else:
+            out_a_rail_b[b] = wp.vec3(0.0, 0.0, 0.0)
+    else:
+        out_xc_r[b] = xc
+        out_vc_r[b] = vc
+        out_w_r[b] = wb
+        out_a_rail_b[b] = wp.vec3(0.0, 0.0, 0.0)
+
+    # 3. Aero inputs + wind at sim_time
+    out_x_base[b] = xc - offset_old
+    out_R_bw[b] = R_bw
+    out_omega_w[b] = omega_w
+
+    t_s = sim_time[b]
+    two_pi = 6.283185307179586
+    ga = gust_amp[b]
+    gf = gust_freq[b]
+    gp = gust_phase[b]
+    w_vec = wind_mean[b] + wp.vec3(
+        ga[0] * wp.sin(two_pi * gf[0] * t_s + gp[0]),
+        ga[1] * wp.sin(two_pi * gf[1] * t_s + gp[1]),
+        ga[2] * wp.sin(two_pi * gf[2] * t_s + gp[2]),
+    )
+    ps = pulse_start[b]
+    pd = pulse_dur[b]
+    if t_s >= ps and t_s <= (ps + pd):
+        tau = wp.clamp((t_s - ps) / wp.max(pd, 1.0e-6), 0.0, 1.0)
+        pm = 0.5 * (1.0 - wp.cos(two_pi * tau))
+        w_vec = w_vec + pulse_vec[b] * pm
+    out_wind_w[b] = w_vec
+
+
+@wp.kernel
+def _apply_aero_wrench_kernel(
+    base_id: int,
+    nbody: int,
+    nv: int,
+    fd0: int, fd1: int, fd2: int, fd3: int,
+    x_com: wp.array(dtype=wp.vec3),
+    x_base: wp.array(dtype=wp.vec3),
+    R_bw: wp.array(dtype=wp.mat33),
+    c_base_cur: wp.array(dtype=wp.vec3),
+    F_tot_w: wp.array(dtype=wp.vec3),
+    tau_com_w: wp.array(dtype=wp.vec3),
+    tau_hinge: wp.array2d(dtype=float),
+    wxfrc: wp.array3d(dtype=float),
+    wqfrc: wp.array2d(dtype=float),
+):
+    b = wp.tid()
+    for j in range(nbody):
+        for k in range(6):
+            wxfrc[b, j, k] = 0.0
+    for d in range(nv):
+        wqfrc[b, d] = 0.0
+    F = F_tot_w[b]
+    x_base_com = x_base[b] + R_bw[b] * c_base_cur[b]
+    tau_base = tau_com_w[b] + wp.cross(x_com[b] - x_base_com, F)
+    wxfrc[b, base_id, 0] = F[0]
+    wxfrc[b, base_id, 1] = F[1]
+    wxfrc[b, base_id, 2] = F[2]
+    wxfrc[b, base_id, 3] = tau_base[0]
+    wxfrc[b, base_id, 4] = tau_base[1]
+    wxfrc[b, base_id, 5] = tau_base[2]
+    wqfrc[b, fd0] = tau_hinge[b, 0]
+    wqfrc[b, fd1] = tau_hinge[b, 1]
+    wqfrc[b, fd2] = tau_hinge[b, 2]
+    wqfrc[b, fd3] = tau_hinge[b, 3]
+
+
+@wp.kernel
+def _phys_post_mjw_1ms_kernel(
+    alive: wp.array(dtype=wp.uint8),
+    on_r: wp.array(dtype=wp.uint8),
+    use_rail: int,
+    base_id: int,
+    dt: float,
+    gravity: wp.vec3,
+    fin_act_kp: wp.vec4,
+    fin_act_kv: wp.vec4,
+    has_wqaccw: int,
+    # Warp state
+    wq: wp.array2d(dtype=float),
+    wv: wp.array2d(dtype=float),
+    wcvel: wp.array3d(dtype=float),
+    wqaccw: wp.array2d(dtype=float),
+    freeze_time: wp.array(dtype=float),
+    warp_clock: wp.array(dtype=float),
+    # Parent state (mutated in-place)
+    x_com: wp.array(dtype=wp.vec3),
+    q_bw: wp.array(dtype=wp.vec4),
+    v_com: wp.array(dtype=wp.vec3),
+    omega_b: wp.array(dtype=wp.vec3),
+    fin_q_rad: wp.array2d(dtype=float),
+    prev_v_origin: wp.array(dtype=wp.vec3),
+    sim_time: wp.array(dtype=float),
+    step_ms: wp.array(dtype=wp.int64),
+    # Constants & rail/snapshot inputs
+    c_tot: wp.array(dtype=wp.vec3),
+    c_base_cur: wp.array(dtype=wp.vec3),
+    rail_quat: wp.array(dtype=wp.vec4),
+    xc_r: wp.array(dtype=wp.vec3),
+    vc_r: wp.array(dtype=wp.vec3),
+    w_r: wp.array(dtype=wp.vec3),
+    a_rail_b: wp.array(dtype=wp.vec3),
+    fin_ctrl_rad: wp.array2d(dtype=float),
+    wq_old: wp.array2d(dtype=float),
+    wv_old: wp.array2d(dtype=float),
+    x_old: wp.array(dtype=wp.vec3),
+    v_old: wp.array(dtype=wp.vec3),
+    q_old: wp.array(dtype=wp.vec4),
+    w_old: wp.array(dtype=wp.vec3),
+    f_old: wp.array2d(dtype=float),
+    pv_old: wp.array(dtype=wp.vec3),
+    out_accel_b: wp.array(dtype=wp.vec3),
+):
+    b = wp.tid()
+    freeze_time[b] = warp_clock[b]
+    if alive[b] == wp.uint8(0):
+        for k in range(11):
+            wq[b, k] = wq_old[b, k]
+        for k in range(10):
+            wv[b, k] = wv_old[b, k]
+        x_com[b] = x_old[b]
+        v_com[b] = v_old[b]
+        q_bw[b] = q_old[b]
+        omega_b[b] = w_old[b]
+        for k in range(4):
+            fin_q_rad[b, k] = f_old[b, k]
+        prev_v_origin[b] = pv_old[b]
+        out_accel_b[b] = wp.vec3(0.0, 0.0, 0.0)
+        return
+
+    ct = c_tot[b]
+    if use_rail != 0 and on_r[b] != wp.uint8(0):
+        xcr = xc_r[b]
+        vcr = vc_r[b]
+        wr = w_r[b]
+        rq = rail_quat[b]
+        x_com[b] = xcr
+        q_bw[b] = rq
+        v_com[b] = vcr
+        omega_b[b] = wr
+        for k in range(4):
+            kp_k = fin_act_kp[k]
+            kv_k = fin_act_kv[k]
+            qf = (f_old[b, k] + (dt / kv_k) * kp_k * fin_ctrl_rad[b, k]) / (1.0 + dt * kp_k / kv_k)
+            fin_q_rad[b, k] = qf
+            wq[b, 7 + k] = qf
+        R_r = _quat_to_mat33(rq)
+        off = R_r * ct
+        ow = R_r * wr
+        orig_v = vcr - wp.cross(ow, off)
+        bp = xcr - off
+        wq[b, 0] = bp[0]; wq[b, 1] = bp[1]; wq[b, 2] = bp[2]
+        wq[b, 3] = rq[0]; wq[b, 4] = rq[1]; wq[b, 5] = rq[2]; wq[b, 6] = rq[3]
+        wv[b, 0] = orig_v[0]; wv[b, 1] = orig_v[1]; wv[b, 2] = orig_v[2]
+        wv[b, 3] = wr[0]; wv[b, 4] = wr[1]; wv[b, 5] = wr[2]
+        wv[b, 6] = 0.0; wv[b, 7] = 0.0; wv[b, 8] = 0.0; wv[b, 9] = 0.0
+        prev_v_origin[b] = orig_v
+        if has_wqaccw != 0:
+            for k in range(10):
+                wqaccw[b, k] = 0.0
+        out_accel_b[b] = a_rail_b[b]
+    else:
+        qb = wp.vec4(wq[b, 3], wq[b, 4], wq[b, 5], wq[b, 6])
+        R = _quat_to_mat33(qb)
+        xb = wp.vec3(wq[b, 0], wq[b, 1], wq[b, 2])
+        xc = xb + R * ct
+        xbc = xb + R * c_base_cur[b]
+        ow = wp.vec3(wcvel[b, base_id, 0], wcvel[b, base_id, 1], wcvel[b, base_id, 2])
+        vbc = wp.vec3(wcvel[b, base_id, 3], wcvel[b, base_id, 4], wcvel[b, base_id, 5])
+        vc = vbc + wp.cross(ow, xc - xbc)
+        R_T = wp.transpose(R)
+        wb = R_T * ow
+        x_com[b] = xc
+        q_bw[b] = qb
+        v_com[b] = vc
+        omega_b[b] = wb
+        for k in range(4):
+            fin_q_rad[b, k] = wq[b, 7 + k]
+        vo = wp.vec3(wv[b, 0], wv[b, 1], wv[b, 2])
+        aw = (vo - pv_old[b]) / dt
+        prev_v_origin[b] = vo
+        out_accel_b[b] = R_T * (aw - gravity)
+
+    sim_time[b] = sim_time[b] + dt
+    step_ms[b] = step_ms[b] + wp.int64(1)
+
+
+@wp.kernel
+def _contact_clear_kernel(hit_mask: wp.array(dtype=wp.int32)):
+    hit_mask[wp.tid()] = wp.int32(0)
+
+
+@wp.kernel
+def _contact_scatter_kernel(
+    nacon: wp.array(dtype=wp.int32),
+    contact_geom: wp.array2d(dtype=wp.int32),
+    contact_worldid: wp.array(dtype=wp.int32),
+    ship_mask: wp.array(dtype=wp.uint8),
+    upper_mask: wp.array(dtype=wp.uint8),
+    geom_category: wp.array(dtype=wp.int64),
+    hit_mask: wp.array(dtype=wp.int32),
+):
+    i = wp.tid()
+    if i >= nacon[0]:
+        return
+    g1 = contact_geom[i, 0]
+    g2 = contact_geom[i, 1]
+    s1 = ship_mask[g1] != wp.uint8(0)
+    s2 = ship_mask[g2] != wp.uint8(0)
+    if s1 == s2:
+        return
+    other = g2 if s1 else g1
+    cat = geom_category[other]
+    bit = wp.int32(0)
+    if cat == wp.int64(1):
+        bit = wp.int32(1)
+    elif cat == wp.int64(2):
+        bit = wp.int32(2)
+        if upper_mask[other] != wp.uint8(0):
+            bit = wp.int32(10)  # 2 | 8
+    elif cat == wp.int64(3):
+        bit = wp.int32(4)
+    if bit != wp.int32(0):
+        w = contact_worldid[i]
+        wp.atomic_or(hit_mask, w, bit)
+
+
+@wp.kernel
+def _contact_finalize_kernel(
+    hit_mask: wp.array(dtype=wp.int32),
+    free_now: wp.array(dtype=wp.uint8),
+    x_base_now: wp.array(dtype=wp.vec3),
+    sim_time: wp.array(dtype=float),
+    tgt_y: float,
+    target_gid: int,
+    first_contact_time: wp.array(dtype=float),
+    first_contact_code: wp.array(dtype=wp.int64),
+    first_contact_other: wp.array(dtype=wp.int64),
+    term_code: wp.array(dtype=wp.int64),
+    base_upper_hit: wp.array(dtype=wp.uint8),
+    alive: wp.array(dtype=wp.uint8),
+):
+    b = wp.tid()
+    if free_now[b] != wp.uint8(0) and term_code[b] == wp.int64(0):
+        m = hit_mask[b]
+        hit_t = (m & wp.int32(1)) != wp.int32(0)
+        hit_b = (m & wp.int32(2)) != wp.int32(0)
+        hit_g = (m & wp.int32(4)) != wp.int32(0)
+        hit_u = (m & wp.int32(8)) != wp.int32(0)
+        if (hit_t or hit_b or hit_g) and first_contact_time[b] < 0.0:
+            first_contact_time[b] = sim_time[b]
+            if hit_t:
+                first_contact_code[b] = wp.int64(1)
+                first_contact_other[b] = wp.int64(target_gid)
+            elif hit_b:
+                first_contact_code[b] = wp.int64(2)
+                first_contact_other[b] = wp.int64(-1)
+            else:
+                first_contact_code[b] = wp.int64(3)
+                first_contact_other[b] = wp.int64(-1)
+
+        if hit_t:
+            term_code[b] = wp.int64(1)
+        elif hit_b:
+            term_code[b] = wp.int64(2)
+            if hit_u:
+                base_upper_hit[b] = wp.uint8(1)
+        elif hit_g:
+            term_code[b] = wp.int64(3)
+        else:
+            xb = x_base_now[b]
+            if xb[2] <= 0.08:
+                term_code[b] = wp.int64(3)
+            elif xb[1] > tgt_y + 2.5:
+                term_code[b] = wp.int64(4)
+
+    if term_code[b] != wp.int64(0):
+        alive[b] = wp.uint8(0)
+
+
 class WarpSubstepKernels:
-    """Zero-copy launcher for fused 1ms servo + sensors Warp kernels."""
+    """Zero-copy launcher for fused 1ms servo + physics + sensors + contact Warp kernels."""
 
     def __init__(self, env):
         self.env = env
@@ -385,6 +794,60 @@ class WarpSubstepKernels:
         self.out_x_base_wp = wp.from_torch(self.out_x_base_t, dtype=wp.vec3)
         self.out_free_wp = wp.from_torch(self.out_free_t.view(torch.uint8), dtype=wp.uint8)
 
+        # Pre-allocated scratch buffers for fused physics + contact kernels (zero per-substep alloc!)
+        dev = env.device
+        self._wq_old = torch.empty((self.B, 11), device=dev, dtype=torch.float32)
+        self._wv_old = torch.empty((self.B, 10), device=dev, dtype=torch.float32)
+        self._x_old = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._v_old = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._q_old = torch.empty((self.B, 4), device=dev, dtype=torch.float32)
+        self._w_old = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._f_old = torch.empty((self.B, 4), device=dev, dtype=torch.float32)
+        self._pv_old = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._on_r = torch.empty((self.B,), device=dev, dtype=torch.uint8)
+        self._xc_r = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._vc_r = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._w_r = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._a_rail_b = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._aero_xb = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._aero_R = torch.empty((self.B, 3, 3), device=dev, dtype=torch.float32)
+        self._aero_ow = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._aero_wind = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._out_accel_t = torch.empty((self.B, 3), device=dev, dtype=torch.float32)
+        self._hit_mask_t = torch.zeros((self.B,), device=dev, dtype=torch.int32)
+        self._dummy_wqaccw = torch.empty((self.B, 10), device=dev, dtype=torch.float32)
+
+        self._wq_old_wp = wp.from_torch(self._wq_old, dtype=wp.float32)
+        self._wv_old_wp = wp.from_torch(self._wv_old, dtype=wp.float32)
+        self._x_old_wp = wp.from_torch(self._x_old, dtype=wp.vec3)
+        self._v_old_wp = wp.from_torch(self._v_old, dtype=wp.vec3)
+        self._q_old_wp = wp.from_torch(self._q_old, dtype=wp.vec4)
+        self._w_old_wp = wp.from_torch(self._w_old, dtype=wp.vec3)
+        self._f_old_wp = wp.from_torch(self._f_old, dtype=wp.float32)
+        self._pv_old_wp = wp.from_torch(self._pv_old, dtype=wp.vec3)
+        self._on_r_wp = wp.from_torch(self._on_r, dtype=wp.uint8)
+        self._xc_r_wp = wp.from_torch(self._xc_r, dtype=wp.vec3)
+        self._vc_r_wp = wp.from_torch(self._vc_r, dtype=wp.vec3)
+        self._w_r_wp = wp.from_torch(self._w_r, dtype=wp.vec3)
+        self._a_rail_b_wp = wp.from_torch(self._a_rail_b, dtype=wp.vec3)
+        self._aero_xb_wp = wp.from_torch(self._aero_xb, dtype=wp.vec3)
+        self._aero_R_wp = wp.from_torch(self._aero_R, dtype=wp.mat33)
+        self._aero_ow_wp = wp.from_torch(self._aero_ow, dtype=wp.vec3)
+        self._aero_wind_wp = wp.from_torch(self._aero_wind, dtype=wp.vec3)
+        self._out_accel_wp = wp.from_torch(self._out_accel_t, dtype=wp.vec3)
+        self._hit_mask_wp = wp.from_torch(self._hit_mask_t, dtype=wp.int32)
+
+        gv = env.gravity.detach().cpu().reshape(-1).tolist()
+        self.gravity_v3 = wp.vec3(float(gv[0]), float(gv[1]), float(gv[2]))
+        kp_l = env.fin_act_kp.detach().cpu().reshape(-1).tolist()
+        kv_l = env.fin_act_kv.detach().cpu().reshape(-1).tolist()
+        self.fin_act_kp_v4 = wp.vec4(float(kp_l[0]), float(kp_l[1]), float(kp_l[2]), float(kp_l[3]))
+        self.fin_act_kv_v4 = wp.vec4(float(kv_l[0]), float(kv_l[1]), float(kv_l[2]), float(kv_l[3]))
+        self.naconmax = int(env._wcontact_geom.shape[0])
+        self.nbody = int(env._wxfrc.shape[1])
+        self.nv = int(env._wqfrc.shape[1])
+        self.fd = [int(x) for x in env._warp_fin_dofs]
+
         cp = env.cam_pos_b.detach().cpu().reshape(-1).tolist()
         self.cam_pos_b = wp.vec3(float(cp[0]), float(cp[1]), float(cp[2]))
         gw = env.green_world.detach().cpu().reshape(-1).tolist()
@@ -396,6 +859,187 @@ class WarpSubstepKernels:
         ab = env._imu_accel_bias_t.detach().cpu().reshape(-1).tolist()
         self.imu_gyro_bias = wp.vec3(float(gb[0]), float(gb[1]), float(gb[2]))
         self.imu_accel_bias = wp.vec3(float(ab[0]), float(ab[1]), float(ab[2]))
+
+    def step_physics_and_aero(self, alive: torch.Tensor, fin_ctrl_rad: torch.Tensor) -> torch.Tensor:
+        """Full 1ms Warp physics substep (pre + aero + mjw.step graph + post) with ZERO CPU-GPU syncs."""
+        e = self.env
+        wp.launch(
+            _phys_pre_mjw_1ms_kernel,
+            dim=self.B,
+            inputs=[
+                wp.from_torch(alive.view(torch.uint8), dtype=wp.uint8),
+                wp.from_torch(e.rail_on.view(torch.uint8), dtype=wp.uint8),
+                1 if e.use_rail else 0,
+                float(e.dt),
+                self.gravity_v3,
+                wp.from_torch(e.sim_time, dtype=wp.float32),
+                wp.from_torch(e._warp_clock, dtype=wp.float32),
+                wp.from_torch(e.x_com, dtype=wp.vec3),
+                wp.from_torch(e.q_bw, dtype=wp.vec4),
+                wp.from_torch(e.v_com, dtype=wp.vec3),
+                wp.from_torch(e.omega_b, dtype=wp.vec3),
+                wp.from_torch(e.fin_q_rad, dtype=wp.float32),
+                wp.from_torch(e.c_tot, dtype=wp.vec3),
+                wp.from_torch(e._wq, dtype=wp.float32),
+                wp.from_torch(e._wv, dtype=wp.float32),
+                wp.from_torch(e._wctrl, dtype=wp.float32),
+                wp.from_torch(e._warp_prev_v_origin, dtype=wp.vec3),
+                wp.from_torch(fin_ctrl_rad, dtype=wp.float32),
+                wp.from_torch(e.rail_s, dtype=wp.float32),
+                wp.from_torch(e.rail_v, dtype=wp.float32),
+                wp.from_torch(e.rail_L, dtype=wp.float32),
+                wp.from_torch(e.rail_start_pos, dtype=wp.vec3),
+                wp.from_torch(e.rail_dir, dtype=wp.vec3),
+                wp.from_torch(e.rail_quat, dtype=wp.vec4),
+                wp.from_torch(e.rail_m_tot, dtype=wp.float32),
+                wp.from_torch(e.rail_f_peak, dtype=wp.float32),
+                wp.from_torch(e.rail_f_resist, dtype=wp.float32),
+                wp.from_torch(e.rail_hook_gain, dtype=wp.float32),
+                wp.from_torch(e.tip_off_rad_s, dtype=wp.vec3),
+                wp.from_torch(e.wind_mean, dtype=wp.vec3),
+                wp.from_torch(e.gust_amp, dtype=wp.vec3),
+                wp.from_torch(e.gust_freq, dtype=wp.vec3),
+                wp.from_torch(e.gust_phase, dtype=wp.vec3),
+                wp.from_torch(e.pulse_vec, dtype=wp.vec3),
+                wp.from_torch(e.pulse_start, dtype=wp.float32),
+                wp.from_torch(e.pulse_dur, dtype=wp.float32),
+                self._wq_old_wp, self._wv_old_wp,
+                self._x_old_wp, self._v_old_wp, self._q_old_wp, self._w_old_wp,
+                self._f_old_wp, self._pv_old_wp,
+                self._on_r_wp, self._xc_r_wp, self._vc_r_wp, self._w_r_wp, self._a_rail_b_wp,
+                self._aero_xb_wp, self._aero_R_wp, self._aero_ow_wp, self._aero_wind_wp,
+            ],
+            device=self.wp_dev,
+        )
+
+        F_tot_w, tau_com_w, tau_hinge = e._compute_aero_wrench(
+            self._aero_xb, self._aero_R, e.x_com, e.v_com, self._aero_ow, e.omega_b, self._aero_wind, e.fin_q_rad
+        )
+
+        wp.launch(
+            _apply_aero_wrench_kernel,
+            dim=self.B,
+            inputs=[
+                int(e._warp_base_id), self.nbody, self.nv,
+                self.fd[0], self.fd[1], self.fd[2], self.fd[3],
+                wp.from_torch(e.x_com, dtype=wp.vec3),
+                self._aero_xb_wp,
+                self._aero_R_wp,
+                wp.from_torch(e.c_base_cur, dtype=wp.vec3),
+                wp.from_torch(F_tot_w, dtype=wp.vec3),
+                wp.from_torch(tau_com_w, dtype=wp.vec3),
+                wp.from_torch(tau_hinge, dtype=wp.float32),
+                wp.from_torch(e._wxfrc, dtype=wp.float32),
+                wp.from_torch(e._wqfrc, dtype=wp.float32),
+            ],
+            device=self.wp_dev,
+        )
+
+        if e._warp_step_graph is None:
+            with wp.ScopedCapture(force_module_load=True) as capture:
+                e._mjw.step(e._warp_model, e._warp_data)
+            e._warp_step_graph = capture.graph
+        wp.capture_launch(e._warp_step_graph)
+
+        has_wqaccw = 1 if (e._wqaccw is not None) else 0
+        wqaccw_t = e._wqaccw if has_wqaccw else self._dummy_wqaccw
+        wp.launch(
+            _phys_post_mjw_1ms_kernel,
+            dim=self.B,
+            inputs=[
+                wp.from_torch(alive.view(torch.uint8), dtype=wp.uint8),
+                self._on_r_wp,
+                1 if e.use_rail else 0,
+                int(e._warp_base_id),
+                float(e.dt),
+                self.gravity_v3,
+                self.fin_act_kp_v4,
+                self.fin_act_kv_v4,
+                has_wqaccw,
+                wp.from_torch(e._wq, dtype=wp.float32),
+                wp.from_torch(e._wv, dtype=wp.float32),
+                wp.from_torch(e._wcvel, dtype=wp.float32),
+                wp.from_torch(wqaccw_t, dtype=wp.float32),
+                wp.from_torch(e._warp_freeze_views["time"], dtype=wp.float32),
+                wp.from_torch(e._warp_clock, dtype=wp.float32),
+                wp.from_torch(e.x_com, dtype=wp.vec3),
+                wp.from_torch(e.q_bw, dtype=wp.vec4),
+                wp.from_torch(e.v_com, dtype=wp.vec3),
+                wp.from_torch(e.omega_b, dtype=wp.vec3),
+                wp.from_torch(e.fin_q_rad, dtype=wp.float32),
+                wp.from_torch(e._warp_prev_v_origin, dtype=wp.vec3),
+                wp.from_torch(e.sim_time, dtype=wp.float32),
+                wp.from_torch(e.step_ms, dtype=wp.int64),
+                wp.from_torch(e.c_tot, dtype=wp.vec3),
+                wp.from_torch(e.c_base_cur, dtype=wp.vec3),
+                wp.from_torch(e.rail_quat, dtype=wp.vec4),
+                self._xc_r_wp, self._vc_r_wp, self._w_r_wp, self._a_rail_b_wp,
+                wp.from_torch(fin_ctrl_rad, dtype=wp.float32),
+                self._wq_old_wp, self._wv_old_wp,
+                self._x_old_wp, self._v_old_wp, self._q_old_wp, self._w_old_wp,
+                self._f_old_wp, self._pv_old_wp,
+                self._out_accel_wp,
+            ],
+            device=self.wp_dev,
+        )
+        return self._out_accel_t
+
+    def step_contact_termination(
+        self,
+        term_code: torch.Tensor,
+        base_upper_hit: torch.Tensor,
+        free_now: torch.Tensor,
+        x_base_now: torch.Tensor,
+        tgt_y: float,
+        alive: torch.Tensor,
+    ):
+        """Zero-sync GPU contact classification + fallback ground/overshoot + alive update."""
+        e = self.env
+        wp.launch(_contact_clear_kernel, dim=self.B, inputs=[self._hit_mask_wp], device=self.wp_dev)
+        wp.launch(
+            _contact_scatter_kernel,
+            dim=self.naconmax,
+            inputs=[
+                wp.from_torch(e._wnacon, dtype=wp.int32),
+                wp.from_torch(e._wcontact_geom, dtype=wp.int32),
+                wp.from_torch(e._wcontact_worldid, dtype=wp.int32),
+                wp.from_torch(e._warp_ship_mask.view(torch.uint8), dtype=wp.uint8),
+                wp.from_torch(e._warp_upper_mask.view(torch.uint8), dtype=wp.uint8),
+                wp.from_torch(e._warp_geom_category, dtype=wp.int64),
+                self._hit_mask_wp,
+            ],
+            device=self.wp_dev,
+        )
+        wp.launch(
+            _contact_finalize_kernel,
+            dim=self.B,
+            inputs=[
+                self._hit_mask_wp,
+                wp.from_torch(free_now.view(torch.uint8), dtype=wp.uint8),
+                wp.from_torch(x_base_now, dtype=wp.vec3),
+                wp.from_torch(e.sim_time, dtype=wp.float32),
+                float(tgt_y),
+                int(e._warp_target_gid),
+                wp.from_torch(e._warp_first_contact_time, dtype=wp.float32),
+                wp.from_torch(e._warp_first_contact_code, dtype=wp.int64),
+                wp.from_torch(e._warp_first_contact_other, dtype=wp.int64),
+                wp.from_torch(term_code, dtype=wp.int64),
+                wp.from_torch(base_upper_hit.view(torch.uint8), dtype=wp.uint8),
+                wp.from_torch(alive.view(torch.uint8), dtype=wp.uint8),
+            ],
+            device=self.wp_dev,
+        )
+
+    def sync_torch_to_warp(self):
+        """GPU-only stream wait: Warp waits for preceding PyTorch ops with ZERO CPU stall."""
+        wp_s = wp.get_stream(self.wp_dev)
+        pt_s = wp.stream_from_torch(torch.cuda.current_stream())
+        wp_s.wait_stream(pt_s)
+
+    def sync_warp_to_torch(self):
+        """GPU-only stream wait: PyTorch waits for preceding Warp ops with ZERO CPU stall."""
+        wp_s = wp.get_stream(self.wp_dev)
+        torch.cuda.current_stream().wait_stream(wp.stream_to_torch(wp_s))
 
     def step_servo(self, alive: torch.Tensor) -> torch.Tensor:
         e = self.env

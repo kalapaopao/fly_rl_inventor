@@ -337,16 +337,11 @@ class OuterLoopGuidedEnv:
 
         obs, rew, dones, info = self.env.step(fin_act)
         if self.feature_version >= 3:
-            # Outer-loop smoothness + command-energy + soft anti-saturation regularization:
-            # suppresses 20ms non-minimum-phase oscillation and terminal full-deflection stall
-            # (1,000-ep diagnostic showed low-sat flights hit 92-93% vs 57-62% when slamming >0.95).
+            # Outer-loop smoothness + command-energy regularization:
+            # suppresses 20ms non-minimum-phase oscillation and forces both privileged Teachers and Students
+            # into calm, proportional (|act|~0.30) high-tolerance arcs that transfer cleanly to real vision.
             ocmd_sq = (cmd_norm ** 2).sum(dim=-1)
-            sat_pen = ((cmd_norm.abs() - 0.85).clamp(min=0.0) ** 2).sum(dim=-1)
-            rew = rew - torch.where(
-                (~was_on_rail) & (~dones),
-                0.08 * d_ocmd_sq + 0.05 * ocmd_sq + 0.15 * sat_pen,
-                torch.zeros_like(rew),
-            )
+            rew = rew - torch.where((~was_on_rail) & (~dones), 0.08 * d_ocmd_sq + 0.05 * ocmd_sq, torch.zeros_like(rew))
         if self.feature_version >= 2:
             self._update_onboard_memory()
             if "trunc_ids" in info and "trunc_critic_obs" in info:

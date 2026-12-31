@@ -234,6 +234,7 @@ def main():
     parser.add_argument("--eval-episodes", type=int, default=50)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-min", type=float, default=5e-5)
+    parser.add_argument("--kl-target", type=float, default=0.0, help="Isaac Lab Adaptive KL target (e.g. 0.012; 0=cosine LR)")
     parser.add_argument("--ent-coef", type=float, default=0.002)
     parser.add_argument("--min-std", type=float, default=0.10)
     parser.add_argument("--reset-std", type=float, default=0.0)
@@ -336,6 +337,7 @@ def main():
         feature_version=feature_version,
         target_mode=str(args.target_mode),
     )
+    env.env.fast_training_info = True
     if args.target_mode == "outpost":
         ls = env.env.rand_cfg["launch_speed"]
         ls["ref_speed_m_s"] = 14.35
@@ -434,6 +436,8 @@ def main():
         ))
 
     _push_live_status(running=True)
+    adaptive_lr = float(args.lr)
+    lr_max_a = max(float(args.lr) * 2.0, 6.0e-4)
 
     try:
         while num_timesteps < int(args.total_timesteps):
@@ -501,11 +505,15 @@ def main():
 
             N_total = T * B
             mb_size = min(int(args.batch_size), N_total)
-            prog = min(1.0, max(0.0, float(num_timesteps - step0) / max(1.0, float(int(args.total_timesteps) - step0))))
-            cur_lr = args.lr_min + 0.5 * (args.lr - args.lr_min) * (1.0 + math.cos(math.pi * prog))
+            if float(args.kl_target) > 0.0:
+                cur_lr = adaptive_lr
+            else:
+                prog = min(1.0, max(0.0, float(num_timesteps - step0) / max(1.0, float(int(args.total_timesteps) - step0))))
+                cur_lr = args.lr_min + 0.5 * (args.lr - args.lr_min) * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
 
+            all_kls = []
             for _ in range(args.n_epochs):
                 perm = torch.randperm(N_total, device=device)
                 epoch_kls = []
@@ -525,9 +533,17 @@ def main():
                     torch.nn.utils.clip_grad_norm_(net.parameters(), max_grad_norm)
                     optimizer.step()
                     with torch.no_grad():
-                        epoch_kls.append(float(((ratio - 1.0) - log_ratio).mean().item()))
+                        kl_v = float(((ratio - 1.0) - log_ratio).mean().item())
+                        epoch_kls.append(kl_v)
+                        all_kls.append(kl_v)
                 if np.mean(epoch_kls) > 0.02:
                     break
+            if float(args.kl_target) > 0.0 and all_kls:
+                mean_kl = float(np.mean(all_kls))
+                if mean_kl > float(args.kl_target) * 2.0:
+                    adaptive_lr = max(float(args.lr_min), adaptive_lr / 1.5)
+                elif mean_kl < float(args.kl_target) * 0.5:
+                    adaptive_lr = min(lr_max_a, adaptive_lr * 1.5)
 
             with torch.no_grad():
                 net.log_std.clamp_(min=min_log_std)
@@ -563,6 +579,8 @@ def main():
             if now - last_status_t >= 1.0:
                 last_status_t = now
                 _push_live_status(running=True)
+    adaptive_lr = float(args.lr)
+    lr_max_a = max(float(args.lr) * 2.0, 6.0e-4)
 
             if (num_timesteps - last_save_step) >= int(args.save_freq):
                 last_save_step = num_timesteps
@@ -631,6 +649,8 @@ def main():
                         with torch.no_grad():
                             net.log_std.fill_(math.log(0.25))
                 _push_live_status(running=True)
+    adaptive_lr = float(args.lr)
+    lr_max_a = max(float(args.lr) * 2.0, 6.0e-4)
 
             if STOP_FLAG_PATH.exists():
                 print("[Safe Pause] Stop flag detected — saving latest checkpoint and exiting cleanly.", flush=True)

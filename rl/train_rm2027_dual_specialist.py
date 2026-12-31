@@ -111,14 +111,15 @@ def _train_teacher_for_target(
     total_steps: int = 180_000_000, init_teacher_ckpt: Path | None = None,
     n_envs: int = 8192, obs_stack: int = 10, teacher_hidden: int = 256,
     teacher_target_plate: float = 99.5, max_teacher_steps_cap: int = 800_000_000,
+    n_steps: int = 16, kl_target: float = 0.012,
 ) -> Path:
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,}..{max_teacher_steps_cap:,} steps, target>={teacher_target_plate:.1f}%, n_envs={n_envs}, stack={obs_stack}, hid={teacher_hidden})\n{'='*84}", flush=True)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE A: PRIVILEGED TEACHER ({total_steps:,}..{max_teacher_steps_cap:,} steps, target>={teacher_target_plate:.1f}%, n_envs={n_envs}, n_steps={n_steps}, kl={kl_target}, stack={obs_stack}, hid={teacher_hidden})\n{'='*84}", flush=True)
     teacher_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
-    n_steps = 16
-    batch_size = min(16384, max(4096, n_envs // 4))
-    ppo_epochs = 5 if n_envs >= 32768 else (6 if n_envs >= 16384 else 5)
-    eval_interval = 25_000_000 if n_envs >= 32768 else (15_000_000 if n_envs >= 16384 else 10_000_000)
+    n_steps = max(4, int(n_steps))
+    batch_size = min(4096, max(2048, (n_envs * n_steps) // 16))
+    ppo_epochs = 5
+    eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
 
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
@@ -127,6 +128,7 @@ def _train_teacher_for_target(
         scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
+    env.env.fast_training_info = True
     _configure_target_speed(env, target_mode)
     t_dim = env.critic_dim + EXTRA_PRIV_DIM
     net = GpuAsymmetricActorCritic(actor_dim=t_dim, critic_dim=t_dim, action_dim=2, actor_hidden=teacher_hidden).to(device)
@@ -203,14 +205,18 @@ def _train_teacher_for_target(
         ))
 
     _push_teacher_status(running=True)
+    cur_lr = float(base_lr)
+    lr_min_t = 3.0e-5
+    lr_max_t = max(float(base_lr) * 2.0, 6.0e-4)
 
     try:
         while num_steps < total_steps:
             it += 1
-            frac = min(1.0, num_steps / max(total_steps, 1))
-            lr_now = max(5e-5, base_lr * (1.0 - 0.85 * frac))
+            if kl_target <= 0.0:
+                frac = min(1.0, num_steps / max(total_steps, 1))
+                cur_lr = max(5e-5, base_lr * (1.0 - 0.85 * frac))
             for pg in opt.param_groups:
-                pg["lr"] = lr_now
+                pg["lr"] = cur_lr
 
             with torch.no_grad():
                 for t in range(T):
@@ -259,18 +265,28 @@ def _train_teacher_for_target(
             f_adv = buf_adv.reshape(N)
             f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
+            iter_kls = []
             for _ in range(ppo_epochs):
                 perm = torch.randperm(N, device=device)
                 for s in range(0, N, batch_size):
                     idx = perm[s : s + batch_size]
                     _, nlp, ent, nv = net.get_action_and_value(f_obs[idx], f_obs[idx], f_act[idx])
-                    ratio = torch.exp((nlp - f_lp[idx]).clamp(-20.0, 20.0))
+                    log_r = (nlp - f_lp[idx]).clamp(-20.0, 20.0)
+                    ratio = torch.exp(log_r)
+                    with torch.no_grad():
+                        iter_kls.append(float(((ratio - 1.0) - log_r).mean().item()))
                     pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.8, 1.2) * f_adv[idx]).mean()
                     vc = f_val[idx] + torch.clamp(nv - f_val[idx], -0.2, 0.2)
                     vl = 0.5 * torch.max((nv - f_ret[idx]) ** 2, (vc - f_ret[idx]) ** 2).mean()
                     loss = pl + 0.5 * vl - 0.001 * ent.mean()
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+            if kl_target > 0.0 and iter_kls:
+                mean_kl = float(np.mean(iter_kls))
+                if mean_kl > kl_target * 2.0:
+                    cur_lr = max(lr_min_t, cur_lr / 1.5)
+                elif mean_kl < kl_target * 0.5:
+                    cur_lr = min(lr_max_t, cur_lr * 1.5)
             with torch.no_grad():
                 net.log_std.clamp_(math.log(0.05), math.log(1.0))
 
@@ -360,6 +376,8 @@ def _train_student_for_target(
     obs_stack: int = 10,
     outer_hidden: int = 256,
     max_ppo_steps_cap: int = 800_000_000,
+    n_steps: int = 16,
+    kl_target: float = 0.010,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
@@ -534,14 +552,15 @@ def _train_student_for_target(
         scene_bundle=scene_bundle, outer_obs_stack=obs_stack,
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
+    env.env.fast_training_info = True
     _configure_target_speed(env, target_mode)
     ppo_lr_init = (8.0e-5 if is_resume else 1.0e-4)
     ent_coef_c = 0.0004 if is_resume else 0.0006
     std_min_c = math.log(0.05)
     std_max_c = math.log(0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
-    B, T = n_envs, 16
-    ppo_mb = min(4096, max(2048, n_envs // 2))
+    B, T = n_envs, max(4, int(n_steps))
+    ppo_mb = min(4096, max(2048, (B * T) // 16))
     ppo_c_epochs = 5
     ppo_eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
@@ -565,7 +584,9 @@ def _train_student_for_target(
     no_improve_evals = 0
     lr_leg_start = 0
     lr_leg_peak = ppo_lr_init
-    lr_floor = 2.0e-5 if is_resume else 4.5e-5
+    lr_floor = 1.5e-5
+    lr_ceil = 2.0e-4 if is_resume else 2.5e-4
+    cur_lr_c = float(ppo_lr_init)
     t0 = time.perf_counter()
     last_status_t = 0.0
     last_rollout_t = 0.0
@@ -591,9 +612,11 @@ def _train_student_for_target(
         while num_steps < ppo_steps:
             it += 1
             frac = min(1.0, num_steps / max(ppo_steps, 1))
-            leg_span = max(ppo_steps - lr_leg_start, 1)
-            leg_frac = min(1.0, max(0.0, (num_steps - lr_leg_start) / leg_span))
-            lr_now = lr_floor + 0.5 * (lr_leg_peak - lr_floor) * (1.0 + math.cos(math.pi * leg_frac))
+            if kl_target <= 0.0:
+                leg_span = max(ppo_steps - lr_leg_start, 1)
+                leg_frac = min(1.0, max(0.0, (num_steps - lr_leg_start) / leg_span))
+                cur_lr_c = lr_floor + 0.5 * (lr_leg_peak - lr_floor) * (1.0 + math.cos(math.pi * leg_frac))
+            lr_now = cur_lr_c
             # Anneal Teacher BC anchor cleanly to 0.0 over first bc_anneal_frac of Phase C
             # so pure-vision Student Actor breaks free from privileged-Teacher averaging bias!
             if bc_anneal_frac <= 0.0 or frac >= bc_anneal_frac:
@@ -662,6 +685,7 @@ def _train_student_for_target(
                 for pg in opt.param_groups:
                     pg["lr"] = lr_now * warm_scale
             kl_stop = False
+            iter_kls_c = []
             for _ in range(ppo_c_epochs):
                 if kl_stop:
                     break
@@ -678,7 +702,8 @@ def _train_student_for_target(
                         ratio = torch.exp(log_r)
                         with torch.no_grad():
                             approx_kl = ((ratio - 1.0) - log_r).mean().item()
-                        if approx_kl > 0.015:
+                            iter_kls_c.append(approx_kl)
+                        if approx_kl > 0.020:
                             kl_stop = True
                             break
                         pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.85, 1.15) * f_adv[idx]).mean()
@@ -693,6 +718,12 @@ def _train_student_for_target(
                             loss = pl + 0.5 * vl - ent_coef_c * ent.mean() + sat_guard
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+            if (not critic_only) and it > critic_warmup_iters + 25 and kl_target > 0.0 and iter_kls_c:
+                mean_kl_c = float(np.mean(iter_kls_c))
+                if mean_kl_c > kl_target * 2.0 or kl_stop:
+                    cur_lr_c = max(lr_floor, cur_lr_c / 1.5)
+                elif mean_kl_c < kl_target * 0.5:
+                    cur_lr_c = min(lr_ceil, cur_lr_c * 1.5)
             with torch.no_grad():
                 net.log_std.clamp_(std_min_c, std_max_c)
 
@@ -745,11 +776,9 @@ def _train_student_for_target(
                     break
                 max_ppo_steps = max(ppo_steps * 2, int(max_ppo_steps_cap))
                 if num_steps >= ppo_steps and best_plate < 95.0 and no_improve_evals < 5 and ppo_steps < max_ppo_steps:
-                    lr_leg_start = num_steps
-                    lr_leg_peak = max(9.0e-5, lr_floor * 2.0)
                     ppo_steps = min(max_ppo_steps, ppo_steps + 80_000_000)
                     print(
-                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps (lr refresh -> {lr_leg_peak:.1e})!",
+                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps (smooth lr={cur_lr_c:.1e})!",
                         flush=True,
                     )
                 _push_student_status(running=True)
@@ -789,8 +818,11 @@ def main():
     p.add_argument("--dagger-rounds", type=int, default=40)
     p.add_argument("--ppo-steps", type=int, default=240_000_000)
     p.add_argument("--max-ppo-steps", type=int, default=800_000_000)
-    p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (16384 recommended on L40/4090/A100)")
-    p.add_argument("--obs-stack", type=int, default=10, help="Outer-loop history frames (10=0.20s, 16=0.32s wind/DR memory)")
+    p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (8192x8 on RTX 5060, 16384x8 on L40)")
+    p.add_argument("--n-steps", type=int, default=8, help="Rollout horizon per PPO update (8 pairs cleanly with n_envs=8192/16384)")
+    p.add_argument("--kl-target", type=float, default=0.012, help="Isaac Lab Adaptive KL target (<=0 disables adaptive LR)")
+    p.add_argument("--teacher-only", action="store_true", help="Stop after Phase A Teacher training")
+    p.add_argument("--obs-stack", type=int, default=10, help="Outer-loop history frames (10=0.20s proven default)")
     p.add_argument("--outer-hidden-dim", type=int, default=256, help="Student outer MLP hidden width (256 or 384; RLP1 auto-adapts)")
     p.add_argument("--teacher-hidden-dim", type=int, default=256, help="Teacher MLP hidden width (256 or 384)")
     p.add_argument("--resume-student", type=str, default=None, help="Resume Student directly into Phase C PPO from saved best_outer_loop.pt")
@@ -842,9 +874,10 @@ def main():
                 obs_stack=args.obs_stack, teacher_hidden=args.teacher_hidden_dim,
                 teacher_target_plate=args.teacher_target_plate,
                 max_teacher_steps_cap=args.max_teacher_steps,
+                n_steps=args.n_steps, kl_target=args.kl_target,
             )
-        if STOP_FLAG_PATH.exists():
-            break
+        if STOP_FLAG_PATH.exists() or args.teacher_only:
+            continue
         resume_s = Path(args.resume_student).resolve() if args.resume_student else None
         results[mode] = _train_student_for_target(
             s_dir, base_s, t_ckpt, inner_ckpt, scene_bundle, mode,
@@ -853,6 +886,7 @@ def main():
             bc_anneal_frac=args.bc_anneal_frac,
             obs_stack=args.obs_stack, outer_hidden=args.outer_hidden_dim,
             max_ppo_steps_cap=args.max_ppo_steps,
+            n_steps=args.n_steps, kl_target=min(args.kl_target, 0.010) if args.kl_target > 0 else 0.0,
         )
         if STOP_FLAG_PATH.exists():
             break

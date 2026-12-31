@@ -2343,99 +2343,110 @@ class GpuDartVecEnv:
 
         # ZERO CPU-GPU syncs inside the 20-substep physics loop!
         use_wp_sub = (self.backend == "warp") and (self._warp_substep_kernels is not None) and (self.link_diagnostics is None)
-        for _ in range(self.n_substeps):
-            if use_wp_sub:
-                fin_ctrl_rad = self._warp_substep_kernels.step_servo(alive)
-            else:
-                fin_ctrl_rad = self._substep_servo_1ms(alive)
+        use_wp_full = use_wp_sub and (B > 32) and (not getattr(self, "_disable_fused_physics", False))
+        if use_wp_full:
+            wsk = self._warp_substep_kernels
+            wsk.sync_torch_to_warp()
+            for _ in range(self.n_substeps):
+                fin_ctrl_rad = wsk.step_servo(alive)
+                accel_b_true = wsk.step_physics_and_aero(alive, fin_ctrl_rad)
+                x_base_now, free_now = wsk.step_sensors(alive, accel_b_true)
+                wsk.step_contact_termination(term_code, base_upper_hit, free_now, x_base_now, tgt_y, alive)
+            wsk.sync_warp_to_torch()
+        else:
+            for _ in range(self.n_substeps):
+                if use_wp_sub:
+                    fin_ctrl_rad = self._warp_substep_kernels.step_servo(alive)
+                else:
+                    fin_ctrl_rad = self._substep_servo_1ms(alive)
 
-            if self.backend == "warp":
-                accel_b_true = self._warp_physics_substep(fin_ctrl_rad, alive)
-                self.sim_time = torch.where(alive, self.sim_time + self.dt, self.sim_time)
-                self.step_ms = torch.where(alive, self.step_ms + 1, self.step_ms)
-            else:
-                # 2. Physics step: branchless on_rail & free_flight
-                on_r = alive & self.rail_on
-                free = alive & (~self.rail_on)
+                if self.backend == "warp":
+                    accel_b_true = self._warp_physics_substep(fin_ctrl_rad, alive)
+                    self.sim_time = torch.where(alive, self.sim_time + self.dt, self.sim_time)
+                    self.step_ms = torch.where(alive, self.step_ms + 1, self.step_ms)
+                else:
+                    # 2. Physics step: branchless on_rail & free_flight
+                    on_r = alive & self.rail_on
+                    free = alive & (~self.rail_on)
 
-                R_bw = _quat_to_mat_t(self.q_bw)
-                x_base = self.x_com - torch.bmm(R_bw, self.c_tot.unsqueeze(-1)).squeeze(-1)
-                omega_w = torch.bmm(R_bw, self.omega_b.unsqueeze(-1)).squeeze(-1)
+                    R_bw = _quat_to_mat_t(self.q_bw)
+                    x_base = self.x_com - torch.bmm(R_bw, self.c_tot.unsqueeze(-1)).squeeze(-1)
+                    omega_w = torch.bmm(R_bw, self.omega_b.unsqueeze(-1)).squeeze(-1)
 
-                xc_r, vc_r, w_r, a_rail_b = self._advance_rail_kinematics(on_r)
+                    xc_r, vc_r, w_r, a_rail_b = self._advance_rail_kinematics(on_r)
 
-                # Free-flight 6-DOF aerodynamics + semi-implicit Euler + exact fin hinge compliance
-                wind_w = self._wind_at(self.sim_time)
-                F_tot_w, tau_com_w, tau_hinge = self._compute_aero_wrench(
-                    x_base, R_bw, self.x_com, self.v_com, omega_w, self.omega_b, wind_w, self.fin_q_rad
-                )
-                # Implicit Euler update of physical fin joint angle under MuJoCo actuator (kp, kv) + aero hinge load
-                kp_f = self.fin_act_kp.unsqueeze(0)
-                kv_f = self.fin_act_kv.unsqueeze(0)
-                q_fin_free = (self.fin_q_rad + (self.dt / kv_f) * (kp_f * fin_ctrl_rad + tau_hinge)) / (1.0 + self.dt * kp_f / kv_f)
-                q_fin_rail = (self.fin_q_rad + (self.dt / kv_f) * (kp_f * fin_ctrl_rad)) / (1.0 + self.dt * kp_f / kv_f)
-                self.fin_q_rad = torch.where(on_r[:, None], q_fin_rail, torch.where(free[:, None], q_fin_free, self.fin_q_rad))
-                a_aero_w = F_tot_w / self.m_tot[:, None]
-                a_com_w = a_aero_w + self.gravity.unsqueeze(0)
-                tau_b = torch.bmm(R_bw.transpose(1, 2), tau_com_w.unsqueeze(-1)).squeeze(-1)
-                Iw = torch.bmm(self.I_com, self.omega_b.unsqueeze(-1)).squeeze(-1)
-                alpha_b = torch.bmm(self.I_inv, (tau_b - torch.cross(self.omega_b, Iw, dim=-1)).unsqueeze(-1)).squeeze(-1)
-
-                v_new = self.v_com + a_com_w * self.dt
-                x_new = self.x_com + v_new * self.dt
-                w_new = self.omega_b + alpha_b * self.dt
-                q_new = _quat_exp_step_t(self.q_bw, w_new, self.dt)
-
-                r_site = -self.c_tot
-                a_aero_b = torch.bmm(R_bw.transpose(1, 2), a_aero_w.unsqueeze(-1)).squeeze(-1)
-                a_site_b = a_aero_b + torch.cross(alpha_b, r_site, dim=-1) + torch.cross(w_new, torch.cross(w_new, r_site, dim=-1), dim=-1)
-
-                # Commit state updates branchlessly
-                self.x_com = torch.where(on_r[:, None], xc_r, torch.where(free[:, None], x_new, self.x_com))
-                self.q_bw = torch.where(on_r[:, None], self.rail_quat, torch.where(free[:, None], q_new, self.q_bw))
-                self.v_com = torch.where(on_r[:, None], vc_r, torch.where(free[:, None], v_new, self.v_com))
-                self.omega_b = torch.where(on_r[:, None], w_r, torch.where(free[:, None], w_new, self.omega_b))
-                accel_b_true = torch.where(on_r[:, None], a_rail_b, a_site_b)
-
-                self.sim_time = torch.where(alive, self.sim_time + self.dt, self.sim_time)
-                self.step_ms = torch.where(alive, self.step_ms + 1, self.step_ms)
-
-            if use_wp_sub:
-                x_base_now, free_now = self._warp_substep_kernels.step_sensors(alive, accel_b_true)
-            else:
-                x_base_now, free_now = self._substep_sensors_1ms(alive, accel_b_true)
-
-            if self.backend == "warp":
-                term_code, base_upper_hit = self._warp_contact_termination(
-                    term_code, base_upper_hit, free_now, x_base_now, tgt_y
-                )
-            else:
-                close_box = free_now & (x_base_now[:, 1] > tgt_y - 1.5) & (x_base_now[:, 1] < tgt_y + 1.5)
-                pts_w = x_base_now.unsqueeze(1) + torch.einsum("bij,pj->bpi", R_now, self.ship_col_pts)
-                diff_b = pts_w.unsqueeze(1) - self.box_pos.view(1, -1, 1, 3)
-                local_b = torch.einsum("kji,bkpj->bkpi", self.box_R, diff_b)
-                inside = (local_b.abs() <= (self.box_half.view(1, -1, 1, 3) + self.box_margins)).all(dim=-1)
-                hit_box = inside.any(dim=-1)
-                hit_plate = close_box & hit_box[:, 0]
-                hit_body = close_box & (~hit_plate) & hit_box[:, 1:].any(dim=-1)
-                new_body = hit_body & (term_code == 0)
-                base_upper_hit = base_upper_hit | (new_body & (hit_box[:, 1:] & self.box_upper[1:]).any(dim=-1))
-                term_code = torch.where(hit_plate & (term_code == 0), torch.ones_like(term_code), term_code)
-                term_code = torch.where(new_body, torch.full_like(term_code, 2), term_code)
-
-                hit_floor = (
-                    free_now
-                    & (term_code == 0)
-                    & (
-                        (x_base_now[:, 2] <= 0.08)
-                        | (pts_w[..., 2] <= self.floor_z + self.floor_contact_margin).any(dim=1)
+                    # Free-flight 6-DOF aerodynamics + semi-implicit Euler + exact fin hinge compliance
+                    wind_w = self._wind_at(self.sim_time)
+                    F_tot_w, tau_com_w, tau_hinge = self._compute_aero_wrench(
+                        x_base, R_bw, self.x_com, self.v_com, omega_w, self.omega_b, wind_w, self.fin_q_rad
                     )
-                )
-                term_code = torch.where(hit_floor, torch.full_like(term_code, 3), term_code)
-                overshot = free_now & (term_code == 0) & (x_base_now[:, 1] > tgt_y + 2.5)
-                term_code = torch.where(overshot, torch.full_like(term_code, 4), term_code)
+                    # Implicit Euler update of physical fin joint angle under MuJoCo actuator (kp, kv) + aero hinge load
+                    kp_f = self.fin_act_kp.unsqueeze(0)
+                    kv_f = self.fin_act_kv.unsqueeze(0)
+                    q_fin_free = (self.fin_q_rad + (self.dt / kv_f) * (kp_f * fin_ctrl_rad + tau_hinge)) / (1.0 + self.dt * kp_f / kv_f)
+                    q_fin_rail = (self.fin_q_rad + (self.dt / kv_f) * (kp_f * fin_ctrl_rad)) / (1.0 + self.dt * kp_f / kv_f)
+                    self.fin_q_rad = torch.where(on_r[:, None], q_fin_rail, torch.where(free[:, None], q_fin_free, self.fin_q_rad))
+                    a_aero_w = F_tot_w / self.m_tot[:, None]
+                    a_com_w = a_aero_w + self.gravity.unsqueeze(0)
+                    tau_b = torch.bmm(R_bw.transpose(1, 2), tau_com_w.unsqueeze(-1)).squeeze(-1)
+                    Iw = torch.bmm(self.I_com, self.omega_b.unsqueeze(-1)).squeeze(-1)
+                    alpha_b = torch.bmm(self.I_inv, (tau_b - torch.cross(self.omega_b, Iw, dim=-1)).unsqueeze(-1)).squeeze(-1)
 
-            alive = alive & (term_code == 0)
+                    v_new = self.v_com + a_com_w * self.dt
+                    x_new = self.x_com + v_new * self.dt
+                    w_new = self.omega_b + alpha_b * self.dt
+                    q_new = _quat_exp_step_t(self.q_bw, w_new, self.dt)
+
+                    r_site = -self.c_tot
+                    a_aero_b = torch.bmm(R_bw.transpose(1, 2), a_aero_w.unsqueeze(-1)).squeeze(-1)
+                    a_site_b = a_aero_b + torch.cross(alpha_b, r_site, dim=-1) + torch.cross(w_new, torch.cross(w_new, r_site, dim=-1), dim=-1)
+
+                    # Commit state updates branchlessly
+                    self.x_com = torch.where(on_r[:, None], xc_r, torch.where(free[:, None], x_new, self.x_com))
+                    self.q_bw = torch.where(on_r[:, None], self.rail_quat, torch.where(free[:, None], q_new, self.q_bw))
+                    self.v_com = torch.where(on_r[:, None], vc_r, torch.where(free[:, None], v_new, self.v_com))
+                    self.omega_b = torch.where(on_r[:, None], w_r, torch.where(free[:, None], w_new, self.omega_b))
+                    accel_b_true = torch.where(on_r[:, None], a_rail_b, a_site_b)
+
+                    self.sim_time = torch.where(alive, self.sim_time + self.dt, self.sim_time)
+                    self.step_ms = torch.where(alive, self.step_ms + 1, self.step_ms)
+
+                if use_wp_sub:
+                    x_base_now, free_now = self._warp_substep_kernels.step_sensors(alive, accel_b_true)
+                else:
+                    x_base_now, free_now = self._substep_sensors_1ms(alive, accel_b_true)
+
+                if self.backend == "warp":
+                    term_code, base_upper_hit = self._warp_contact_termination(
+                        term_code, base_upper_hit, free_now, x_base_now, tgt_y
+                    )
+                else:
+                    close_box = free_now & (x_base_now[:, 1] > tgt_y - 1.5) & (x_base_now[:, 1] < tgt_y + 1.5)
+                    pts_w = x_base_now.unsqueeze(1) + torch.einsum("bij,pj->bpi", R_now, self.ship_col_pts)
+                    diff_b = pts_w.unsqueeze(1) - self.box_pos.view(1, -1, 1, 3)
+                    local_b = torch.einsum("kji,bkpj->bkpi", self.box_R, diff_b)
+                    inside = (local_b.abs() <= (self.box_half.view(1, -1, 1, 3) + self.box_margins)).all(dim=-1)
+                    hit_box = inside.any(dim=-1)
+                    hit_plate = close_box & hit_box[:, 0]
+                    hit_body = close_box & (~hit_plate) & hit_box[:, 1:].any(dim=-1)
+                    new_body = hit_body & (term_code == 0)
+                    base_upper_hit = base_upper_hit | (new_body & (hit_box[:, 1:] & self.box_upper[1:]).any(dim=-1))
+                    term_code = torch.where(hit_plate & (term_code == 0), torch.ones_like(term_code), term_code)
+                    term_code = torch.where(new_body, torch.full_like(term_code, 2), term_code)
+
+                    hit_floor = (
+                        free_now
+                        & (term_code == 0)
+                        & (
+                            (x_base_now[:, 2] <= 0.08)
+                            | (pts_w[..., 2] <= self.floor_z + self.floor_contact_margin).any(dim=1)
+                        )
+                    )
+                    term_code = torch.where(hit_floor, torch.full_like(term_code, 3), term_code)
+                    overshot = free_now & (term_code == 0) & (x_base_now[:, 1] > tgt_y + 2.5)
+                    term_code = torch.where(overshot, torch.full_like(term_code, 4), term_code)
+
+                alive = alive & (term_code == 0)
 
         # Post-substep state & nose-tip distance
         R_end = _quat_to_mat_t(self.q_bw)
@@ -2463,13 +2474,9 @@ class GpuDartVecEnv:
         spd = vel_end.norm(dim=-1)
         rel_tgt = self.target_world_b - nose_end
         v_hat = vel_end / spd.clamp(min=1e-6).unsqueeze(-1)
-        # Modest gravity-drop lead for descent aiming (~15-20 cm lift for Base; compact <=8 cm for steep short-range Outpost
-        # to eliminate the +4.95 cm systematic high-overshoot bias measured on 1,000-ep Outpost evaluation).
+        # Modest gravity-drop lead for descent aiming (~15-20 cm lift without inducing drag/stall)
         t_go = (dist_end / spd.clamp(min=4.0)).clamp(0.0, 0.35)
-        if self.target_mode == "outpost":
-            z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 2.0 * t_go * t_go).clamp(0.0, 0.08), torch.zeros_like(t_go))
-        else:
-            z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 4.5 * t_go * t_go).clamp(0.0, 0.28), torch.zeros_like(t_go))
+        z_lead = torch.where(vel_end[:, 2] <= 0.0, (0.5 * 4.5 * t_go * t_go).clamp(0.0, 0.28), torch.zeros_like(t_go))
         rel_aim = rel_tgt.clone()
         rel_aim[:, 2] = rel_aim[:, 2] + z_lead
         proj = (rel_aim * v_hat).sum(dim=-1).clamp(min=0.0)
@@ -2545,13 +2552,12 @@ class GpuDartVecEnv:
                       | (closest_nose_z >= (plate_z - 0.25)))
         base_rew = torch.where(red_impact, base_upper, base_lower)
         r_term = torch.where(term_code == 2, base_rew, r_term)
-        # Smooth the over-plate cliff without incentivizing high-overshoot skimming on short-range Outpost.
-        if self.target_mode == "outpost":
-            over_plate_skim = (term_code >= 3) & (d_m < 0.14) & (closest_nose_z >= (plate_z - 0.02))
-            ground_rew = torch.where(over_plate_skim, 0.35 * base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
-        else:
-            over_plate_skim = (term_code >= 3) & (d_m < 0.22) & (closest_nose_z >= (plate_z - 0.02))
-            ground_rew = torch.where(over_plate_skim, base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
+        # Smooth the over-plate cliff: if the nose skimmed right over the top plate
+        # (min_dist < 0.22m and closest_nose_z >= plate_z - 0.02m) before landing behind target,
+        # award symmetric upper near-miss credit instead of a harsh -40 ground penalty
+        # so the policy aims dead-center at the plate instead of systematically aiming low!
+        over_plate_skim = (term_code >= 3) & (d_m < 0.22) & (closest_nose_z >= (plate_z - 0.02))
+        ground_rew = torch.where(over_plate_skim, base_upper, -40.0 - 30.0 * d_m.clamp(max=5.0))
         r_term = torch.where(term_code >= 3, ground_rew, r_term)
 
         shaping = r_prog + r_align + r_vis + r_stab + r_smooth
@@ -2581,7 +2587,7 @@ class GpuDartVecEnv:
             info["ep_is_success"] = (term_code[d_ids] == 1).detach().cpu().numpy()
             info["ep_is_base_hit"] = ((term_code[d_ids] == 1) | (term_code[d_ids] == 2)).detach().cpu().numpy()
             info["ep_base_upper"] = red_impact[d_ids].detach().cpu().numpy()
-            if self.backend == "warp":
+            if self.backend == "warp" and (not getattr(self, "fast_training_info", False)):
                 if self.link_diagnostics is not None and hasattr(self,"_link_terminal_snapshot"):
                     info["ep_terminal_link"] = self._link_terminal_snapshot()
                 info["ep_term_time"] = self.sim_time[d_ids].detach().cpu().numpy()
@@ -2592,9 +2598,9 @@ class GpuDartVecEnv:
                 info["ep_first_contact_time"] = self._warp_first_contact_time[d_ids].detach().cpu().numpy()
                 info["ep_first_contact_code"] = self._warp_first_contact_code[d_ids].detach().cpu().numpy()
                 info["ep_first_contact_other_geom"] = self._warp_first_contact_other[d_ids].detach().cpu().numpy()
-            # Keep terminal obs for time-limit bootstrap if needed
-            obs_after = self._build_obs()
+            # Keep terminal obs for time-limit bootstrap ONLY if any env truncated (saves a full _build_obs() on 99.9% of steps!)
             if truncated.any():
+                obs_after = self._build_obs()
                 t_ids = torch.nonzero(truncated, as_tuple=False).squeeze(-1)
                 info["trunc_ids"] = t_ids
                 info["trunc_critic_obs"] = obs_after["critic"][t_ids].clone()
