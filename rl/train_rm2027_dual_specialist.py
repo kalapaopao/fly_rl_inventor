@@ -422,7 +422,7 @@ def _train_student_for_target(
         d_params = list(net.policy_net.parameters()) + list(net.action_net.parameters()) + list(aux_head.parameters())
         d_opt = torch.optim.AdamW(d_params, lr=3e-4, weight_decay=1e-5)
 
-        dagger_envs = min(16384, n_envs)
+        dagger_envs = min(4096, n_envs)
         dagger_steps_per_round = 128 if target_mode == "base" else 96
         dagger_warmup_steps = 160
         env_d = OuterLoopGuidedEnv(
@@ -433,8 +433,8 @@ def _train_student_for_target(
             feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
         )
         _configure_target_speed(env_d, target_mode)
-        max_buf = 2_000_000 if dagger_envs >= 8192 else 1_200_000
-        dagger_mb = 8192 if dagger_envs >= 8192 else 4096
+        max_buf = 1_200_000
+        dagger_mb = 4096
         b_obs = torch.zeros((max_buf, actor_dim), device=device, dtype=torch.float16)
         b_ta = torch.zeros((max_buf, 2), device=device, dtype=torch.float32)
         b_aux = torch.zeros((max_buf, 18), device=device, dtype=torch.float16)
@@ -457,7 +457,11 @@ def _train_student_for_target(
             obs = env_d.reset_all()
 
             for rnd in range(1, dagger_rounds + 1):
-                beta = max(0.0, 0.90 * (1.0 - (rnd - 1) / 25.0))
+                # Keep a 0.15 Teacher-guidance floor + gentle cosine LR decay so long-range Base DAgger never drifts/collapses
+                beta = max(0.15, 0.92 * (1.0 - (rnd - 1) / max(35.0, dagger_rounds * 0.85)))
+                d_lr = 1.0e-4 + 0.5 * (3.0e-4 - 1.0e-4) * (1.0 + math.cos(math.pi * (rnd - 1) / max(1, dagger_rounds - 1)))
+                for pg in d_opt.param_groups:
+                    pg["lr"] = d_lr
                 net.eval()
                 with torch.no_grad():
                     for _ in range(dagger_steps_per_round):
@@ -492,8 +496,10 @@ def _train_student_for_target(
                     for _ in range(180):
                         idx = torch.randint(0, b_sz, (dagger_mb,), device=device)
                         h = net.policy_net(b_obs[idx].to(torch.float32))
-                        pa = torch.clamp(net.action_net(h), -1.0, 1.0)
-                        loss = F.smooth_l1_loss(pa, b_ta[idx], beta=0.05) + 0.15 * F.smooth_l1_loss(aux_head(h), b_aux[idx].to(torch.float32), beta=0.2)
+                        raw_pa = net.action_net(h)
+                        pa = torch.clamp(raw_pa, -1.0, 1.0)
+                        sat_guard = 0.02 * ((raw_pa.abs() - 0.92).clamp(min=0.0) ** 2).mean()
+                        loss = F.smooth_l1_loss(pa, b_ta[idx], beta=0.05) + 0.15 * F.smooth_l1_loss(aux_head(h), b_aux[idx].to(torch.float32), beta=0.2) + sat_guard
                         d_opt.zero_grad(set_to_none=True); loss.backward()
                         nn.utils.clip_grad_norm_(d_params, 1.0); d_opt.step()
 
@@ -520,7 +526,7 @@ def _train_student_for_target(
     # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
     is_resume = (resume_student_ckpt is not None and resume_student_ckpt.exists())
     print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: {'PRECISION POLISH PPO' if is_resume else 'LOW-LR PPO + VISION-GATED BC'} ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
-    net.log_std.data.fill_(math.log(0.075 if is_resume else 0.12))
+    net.log_std.data.fill_(math.log(0.14))
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
@@ -529,15 +535,15 @@ def _train_student_for_target(
         feature_version=OUTER_FEATURE_VERSION, target_mode=target_mode,
     )
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = (7.5e-5 if is_resume else (1.2e-4 if n_envs >= 16384 else 1.0e-4))
-    ent_coef_c = 0.0003 if is_resume else 0.0008
-    std_min_c = math.log(0.04 if is_resume else 0.05)
-    std_max_c = math.log(0.14 if is_resume else 0.25)
+    ppo_lr_init = (8.0e-5 if is_resume else 1.0e-4)
+    ent_coef_c = 0.0004 if is_resume else 0.0006
+    std_min_c = math.log(0.05)
+    std_max_c = math.log(0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, 16
-    ppo_mb = min(16384, max(4096, n_envs // 4))
-    ppo_c_epochs = 5 if n_envs >= 32768 else (6 if n_envs >= 16384 else 5)
-    ppo_eval_interval = 25_000_000 if n_envs >= 32768 else (15_000_000 if n_envs >= 16384 else 10_000_000)
+    ppo_mb = min(4096, max(2048, n_envs // 2))
+    ppo_c_epochs = 5
+    ppo_eval_interval = 15_000_000 if n_envs >= 16384 else 10_000_000
     buf_oa = torch.zeros((T, B, actor_dim), device=device)
     buf_oc = torch.zeros((T, B, critic_dim), device=device)
     buf_ta = torch.zeros((T, B, 2), device=device)
@@ -644,11 +650,15 @@ def _train_student_for_target(
             f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            critic_warmup_iters = 10 if is_resume else 25
+            critic_warmup_iters = 30 if is_resume else 60
             critic_only = it <= critic_warmup_iters
-            # Linear actor LR warmup over first 20 actor-update iterations so fresh Adam never shocks a 66% DAgger policy!
-            if not critic_only and it <= critic_warmup_iters + 20:
-                warm_scale = 0.05 + 0.95 * ((it - critic_warmup_iters) / 20.0)
+            if critic_only:
+                # Train the fresh DAgger Critic briskly at 3e-4 before unfreezing Actor so advantage estimates are clean!
+                for pg in opt.param_groups:
+                    pg["lr"] = 3.0e-4
+            elif it <= critic_warmup_iters + 25:
+                # Linear actor LR warmup over first 25 actor-update iterations so fresh Adam never shocks a 65%+ DAgger policy!
+                warm_scale = 0.05 + 0.95 * ((it - critic_warmup_iters) / 25.0)
                 for pg in opt.param_groups:
                     pg["lr"] = lr_now * warm_scale
             kl_stop = False
@@ -672,12 +682,15 @@ def _train_student_for_target(
                             kl_stop = True
                             break
                         pl = -torch.min(ratio * f_adv[idx], torch.clamp(ratio, 0.85, 1.15) * f_adv[idx]).mean()
+                        raw_mu = net.action_net(net.policy_net(f_oa[idx]))
+                        # Soft pre-activation saturation guard prevents |mu|>1.0 zero-gradient death spiral!
+                        sat_guard = 0.03 * ((raw_mu.abs() - 0.92).clamp(min=0.0) ** 2).mean()
                         if bc_now > 0.0:
-                            ma = torch.clamp(net.action_net(net.policy_net(f_oa[idx])), -1.0, 1.0)
+                            ma = torch.clamp(raw_mu, -1.0, 1.0)
                             bcl = (F.smooth_l1_loss(ma, f_ta[idx], reduction="none", beta=0.05).mean(dim=-1) * f_sn[idx]).sum() / f_sn[idx].sum().clamp(min=1.0)
-                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean() + bc_now * bcl
+                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean() + bc_now * bcl + sat_guard
                         else:
-                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean()
+                            loss = pl + 0.5 * vl - ent_coef_c * ent.mean() + sat_guard
                     opt.zero_grad(set_to_none=True); loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
             with torch.no_grad():

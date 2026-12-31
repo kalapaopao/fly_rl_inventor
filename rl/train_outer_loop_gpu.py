@@ -226,6 +226,7 @@ def main():
     parser.add_argument("--nice", type=int, default=0)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--obs-stack", type=int, default=10)
+    parser.add_argument("--outer-hidden-dim", type=int, default=256)
     parser.add_argument("--init-curriculum", type=float, default=-1.0)
     parser.add_argument("--no-curriculum", action="store_true")
     parser.add_argument("--save-freq", type=int, default=2_000_000)
@@ -234,6 +235,7 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-min", type=float, default=5e-5)
     parser.add_argument("--ent-coef", type=float, default=0.002)
+    parser.add_argument("--min-std", type=float, default=0.10)
     parser.add_argument("--reset-std", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-name", type=str, default=None)
@@ -267,7 +269,7 @@ def main():
             ckpt_file = run_dir / "best_outer_loop.pt"
         if not ckpt_file.exists():
             raise FileNotFoundError(f"Missing latest_outer_loop.pt in {run_dir}")
-        resume_ckpt = torch.load(str(ckpt_file), map_location="cpu")
+        resume_ckpt = torch.load(str(ckpt_file), map_location="cpu", weights_only=False)
         st_path = run_dir / "train_state.json"
         state = json.loads(st_path.read_text(encoding="utf-8")) if st_path.exists() else {}
         inner_ckpt = Path(args.inner_ckpt) if args.inner_ckpt else Path(resume_ckpt["inner_ckpt"])
@@ -292,7 +294,7 @@ def main():
         run_dir.mkdir(parents=True, exist_ok=True)
         obs_stack = max(1, int(args.obs_stack))
         feature_version = OUTER_FEATURE_VERSION
-        actor_hidden = 256
+        actor_hidden = int(args.outer_hidden_dim)
         cur = (0.0 if use_curriculum else 1.25) if args.init_curriculum < 0.0 else float(np.clip(args.init_curriculum, 0.0, 1.25))
         num_timesteps = 0
         state = dict(
@@ -336,9 +338,11 @@ def main():
     )
     if args.target_mode == "outpost":
         ls = env.env.rand_cfg["launch_speed"]
-        ls["ref_speed_m_s"] = 14.1
-        ls["value_m_s"] = 14.1
-        ls["range_m_s"] = [13.4, 14.8]
+        ls["ref_speed_m_s"] = 14.35
+        ls["value_m_s"] = 14.35
+        sc = float(ls.get("scatter_m_s", 0.22)) * 0.85
+        ls["scatter_m_s"] = round(sc, 3)
+        ls["range_m_s"] = [round(14.35 - 2.8 * sc, 2), round(14.35 + 2.8 * sc, 2)]
 
     net = GpuAsymmetricActorCritic(env.actor_dim, env.critic_dim, 2, actor_hidden=actor_hidden).to(device)
     actor_rms = TorchRunningMeanStd((env.actor_dim,), device=device)
@@ -378,7 +382,7 @@ def main():
     B = env.num_envs
     T = int(args.n_steps)
     gamma, gae_lambda, clip_range, vf_coef, max_grad_norm = 0.99, 0.95, 0.2, 0.5, 0.5
-    min_log_std = math.log(0.10)
+    min_log_std = math.log(max(0.02, float(args.min_std)))
 
     buf_actor = torch.zeros((T, B, env.actor_dim), device=device)
     buf_critic = torch.zeros((T, B, env.critic_dim), device=device)
