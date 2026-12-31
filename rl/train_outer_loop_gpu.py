@@ -579,8 +579,6 @@ def main():
             if now - last_status_t >= 1.0:
                 last_status_t = now
                 _push_live_status(running=True)
-    adaptive_lr = float(args.lr)
-    lr_max_a = max(float(args.lr) * 2.0, 6.0e-4)
 
             if (num_timesteps - last_save_step) >= int(args.save_freq):
                 last_save_step = num_timesteps
@@ -649,8 +647,6 @@ def main():
                         with torch.no_grad():
                             net.log_std.fill_(math.log(0.25))
                 _push_live_status(running=True)
-    adaptive_lr = float(args.lr)
-    lr_max_a = max(float(args.lr) * 2.0, 6.0e-4)
 
             if STOP_FLAG_PATH.exists():
                 print("[Safe Pause] Stop flag detected — saving latest checkpoint and exiting cleanly.", flush=True)
