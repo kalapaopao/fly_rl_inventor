@@ -412,9 +412,11 @@ def _train_student_for_target(
         best_eval_reward=-1e9, best_eval_step=-1, best_eval_curriculum=1.0,
     )
 
+    rck_steps = 0
     if resume_student_ckpt is not None and resume_student_ckpt.exists():
         print(f"\n{'='*84}\n  [{target_mode.upper()}] RESUMING STUDENT DIRECTLY INTO PHASE C PPO: {resume_student_ckpt}\n{'='*84}", flush=True)
         rck = torch.load(str(resume_student_ckpt), map_location=device, weights_only=False)
+        rck_steps = int(rck.get("num_timesteps", 0))
         net.policy_net.load_state_dict(rck["policy_net_state_dict"])
         net.action_net.load_state_dict(rck["action_net_state_dict"])
         if "value_net_state_dict" in rck and hasattr(net, "value_net_mlp"):
@@ -543,8 +545,9 @@ def _train_student_for_target(
 
     # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
     is_resume = (resume_student_ckpt is not None and resume_student_ckpt.exists())
+    is_ppo_polish = bool(is_resume and best_d_plate >= 70.0 and rck_steps >= 1_000_000)
     print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: {'PRECISION POLISH PPO' if is_resume else 'LOW-LR PPO + VISION-GATED BC'} ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
-    net.log_std.data.fill_(math.log(0.14))
+    net.log_std.data.fill_(math.log(0.085 if is_ppo_polish else 0.14))
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
@@ -554,10 +557,10 @@ def _train_student_for_target(
     )
     env.env.fast_training_info = True
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = (8.0e-5 if is_resume else 1.0e-4)
-    ent_coef_c = 0.0004 if is_resume else 0.0006
-    std_min_c = math.log(0.05)
-    std_max_c = math.log(0.25)
+    ppo_lr_init = (6.0e-5 if is_ppo_polish else (8.0e-5 if is_resume else 1.0e-4))
+    ent_coef_c = 0.0002 if is_ppo_polish else (0.0004 if is_resume else 0.0006)
+    std_min_c = math.log(0.04 if is_ppo_polish else 0.05)
+    std_max_c = math.log(0.14 if is_ppo_polish else 0.25)
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, max(4, int(n_steps))
     ppo_mb = min(4096, max(2048, (B * T) // 16))
@@ -673,7 +676,7 @@ def _train_student_for_target(
             f_val = buf_val.reshape(N); f_ret = buf_ret.reshape(N)
             f_adv = buf_adv.reshape(N); f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-            critic_warmup_iters = 30 if is_resume else 60
+            critic_warmup_iters = 10 if is_ppo_polish else (30 if is_resume else 60)
             critic_only = it <= critic_warmup_iters
             if critic_only:
                 # Train the fresh DAgger Critic briskly at 3e-4 before unfreezing Actor so advantage estimates are clean!
@@ -761,7 +764,8 @@ def _train_student_for_target(
                     hf.write(json.dumps(dict(type="eval", step=int(num_steps), **ev), ensure_ascii=False) + "\n")
                 _save_outer_checkpoint(run_dir, "latest", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
                 if ev["hit_rate_pct"] > best_plate or (abs(ev["hit_rate_pct"] - best_plate) < 0.1 and ev["mean_reward"] > best_rew):
-                    improved_plate = (ev["hit_rate_pct"] >= best_plate + 0.5)
+                    min_gain = 0.2 if best_plate >= 80.0 else 0.5
+                    improved_plate = (ev["hit_rate_pct"] >= best_plate + min_gain)
                     best_plate = ev["hit_rate_pct"]; best_rew = ev["mean_reward"]
                     state["best_eval_reward"] = best_rew; state["best_eval_metrics"] = ev; state["best_eval_step"] = num_steps
                     _save_outer_checkpoint(run_dir, "best", inner_ckpt, net, actor_rms, critic_rms, ret_rms, obs_stack, actor_dim, critic_dim, state, num_steps, OUTER_FEATURE_VERSION, actor_hid)
