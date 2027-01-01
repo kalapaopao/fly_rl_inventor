@@ -16,6 +16,7 @@ for _p in (_REPO_ROOT, _REPO_ROOT / 'sim', _REPO_ROOT / 'rl', _REPO_ROOT / 'ui',
 import argparse
 from collections import deque
 import datetime
+import gc
 import json
 import math
 import os
@@ -126,7 +127,12 @@ def evaluate_outer(
         if done_once.all():
             break
 
+    if hasattr(env, "env"):
+        env.env._warp_substep_kernels = None
+        env.env._compute_aero_wrench = None
+        env.env._warp_step_graph = None
     del env
+    gc.collect()
     torch.cuda.empty_cache()
     plate_pct = float(100.0 * (codes == 1).mean())
     base_pct = float(100.0 * ((codes == 1) | (codes == 2)).mean())
