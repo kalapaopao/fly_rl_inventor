@@ -384,6 +384,7 @@ def _train_student_for_target(
     max_ppo_steps_cap: int = 800_000_000,
     n_steps: int = 16,
     kl_target: float = 0.010,
+    student_target_plate: float = 95.0,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
@@ -552,8 +553,9 @@ def _train_student_for_target(
     # --- Phase C: Low-LR PPO + Decaying Vision-Gated Teacher BC Anchor ---
     is_resume = (resume_student_ckpt is not None and resume_student_ckpt.exists())
     is_ppo_polish = bool(is_resume and best_d_plate >= 70.0 and rck_steps >= 1_000_000)
-    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: {'PRECISION POLISH PPO' if is_resume else 'LOW-LR PPO + VISION-GATED BC'} ({ppo_steps:,} steps, n_envs={n_envs})\n{'='*84}", flush=True)
-    net.log_std.data.fill_(math.log(0.085 if is_ppo_polish else 0.14))
+    is_high_polish = bool(is_ppo_polish and best_d_plate >= 84.0)
+    print(f"\n{'='*84}\n  [{target_mode.upper()}] PHASE C: {'SURGICAL POLISH PPO' if is_high_polish else ('PRECISION POLISH PPO' if is_resume else 'LOW-LR PPO + VISION-GATED BC')} ({ppo_steps:,}..{max_ppo_steps_cap:,} steps, target>={student_target_plate:.1f}%, n_envs={n_envs})\n{'='*84}", flush=True)
+    net.log_std.data.fill_(math.log(0.065 if is_high_polish else (0.085 if is_ppo_polish else 0.14)))
     env = OuterLoopGuidedEnv(
         inner_ckpt_path=inner_ckpt, num_envs=n_envs, device="cuda",
         curriculum_level=1.0, use_rail=True, domain_randomization=True,
@@ -563,10 +565,10 @@ def _train_student_for_target(
     )
     env.env.fast_training_info = True
     _configure_target_speed(env, target_mode)
-    ppo_lr_init = (6.0e-5 if is_ppo_polish else (8.0e-5 if is_resume else 1.0e-4))
-    ent_coef_c = 0.0002 if is_ppo_polish else (0.0004 if is_resume else 0.0006)
-    std_min_c = math.log(0.04 if is_ppo_polish else 0.05)
-    std_max_c = math.log(0.14 if is_ppo_polish else 0.25)
+    ppo_lr_init = (4.5e-5 if is_high_polish else (6.0e-5 if is_ppo_polish else (8.0e-5 if is_resume else 1.0e-4)))
+    ent_coef_c = 0.00015 if is_high_polish else (0.0002 if is_ppo_polish else (0.0004 if is_resume else 0.0006))
+    std_min_c = math.log(0.035 if is_high_polish else (0.04 if is_ppo_polish else 0.05))
+    std_max_c = math.log(0.11 if is_high_polish else (0.14 if is_ppo_polish else 0.25))
     opt = torch.optim.Adam(net.parameters(), lr=ppo_lr_init, eps=1e-5)
     B, T = n_envs, max(4, int(n_steps))
     ppo_mb = min(4096, max(2048, (B * T) // 16))
@@ -591,6 +593,7 @@ def _train_student_for_target(
     ep_base_c = deque(maxlen=max(2048, B))
     num_steps = 0; last_eval = 0; best_plate = best_d_plate; best_rew = -1e9; it = 0
     no_improve_evals = 0
+    target_streak = 0
     lr_leg_start = 0
     lr_leg_peak = ppo_lr_init
     lr_floor = 1.5e-5
@@ -781,14 +784,21 @@ def _train_student_for_target(
                         no_improve_evals += 1
                 else:
                     no_improve_evals += 1
+                if ev["hit_rate_pct"] >= student_target_plate:
+                    target_streak += 1
+                    if target_streak >= 2:
+                        print(f"  [PPO-{target_mode}] TARGET ACHIEVED ({ev['hit_rate_pct']:.1f}% >= {student_target_plate:.1f}% x2)! Early-stopping cleanly.", flush=True)
+                        break
+                else:
+                    target_streak = 0
                 if patience_evals > 0 and num_steps >= 100_000_000 and no_improve_evals >= patience_evals:
-                    print(f"  [PPO-{target_mode}] Plateau early-stop after {no_improve_evals} evals without >=0.5% Plate gain (Best={best_plate:.1f}%).", flush=True)
+                    print(f"  [PPO-{target_mode}] Plateau early-stop after {no_improve_evals} evals without Plate gain (Best={best_plate:.1f}%).", flush=True)
                     break
                 max_ppo_steps = max(ppo_steps * 2, int(max_ppo_steps_cap))
-                if num_steps >= ppo_steps and best_plate < 95.0 and no_improve_evals < 5 and ppo_steps < max_ppo_steps:
-                    ppo_steps = min(max_ppo_steps, ppo_steps + 80_000_000)
+                if num_steps >= ppo_steps and best_plate < student_target_plate and no_improve_evals < max(8, patience_evals // 2) and ppo_steps < max_ppo_steps:
+                    ppo_steps = min(max_ppo_steps, ppo_steps + 100_000_000)
                     print(
-                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps (smooth lr={cur_lr_c:.1e})!",
+                        f"  [PPO-{target_mode}] Still climbing (Best={best_plate:.1f}% < {student_target_plate:.1f}%, no_improve={no_improve_evals}) -> auto-extending to {ppo_steps:,} steps (smooth lr={cur_lr_c:.1e})!",
                         flush=True,
                     )
                 _push_student_status(running=True)
@@ -828,6 +838,7 @@ def main():
     p.add_argument("--dagger-rounds", type=int, default=40)
     p.add_argument("--ppo-steps", type=int, default=240_000_000)
     p.add_argument("--max-ppo-steps", type=int, default=800_000_000)
+    p.add_argument("--student-target-plate", type=float, default=95.0, help="Student early-stop plate hit rate %% (2-eval streak)")
     p.add_argument("--n-envs", type=int, default=8192, help="Parallel GPU envs (8192x8 on RTX 5060, 16384x8 on L40)")
     p.add_argument("--n-steps", type=int, default=8, help="Rollout horizon per PPO update (8 pairs cleanly with n_envs=8192/16384)")
     p.add_argument("--kl-target", type=float, default=0.012, help="Isaac Lab Adaptive KL target (<=0 disables adaptive LR)")
@@ -897,6 +908,7 @@ def main():
             obs_stack=args.obs_stack, outer_hidden=args.outer_hidden_dim,
             max_ppo_steps_cap=args.max_ppo_steps,
             n_steps=args.n_steps, kl_target=min(args.kl_target, 0.010) if args.kl_target > 0 else 0.0,
+            student_target_plate=args.student_target_plate,
         )
         if STOP_FLAG_PATH.exists():
             break
